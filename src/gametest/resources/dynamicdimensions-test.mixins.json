@@ -7,6 +7,7 @@
     "ChunkMapTestMixin",
     "PrepareSpawnTaskTestMixin",
     "RegionFileStorageTestMixin",
+    "SavedDataStorageTestMixin",
     "ServerConfigurationPacketListenerTestMixin"
   ],
   "injectors": {

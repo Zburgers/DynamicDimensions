@@ -37,7 +37,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import java.io.IOException;
 
 /**
- * Test fault injection: region file writes of the dimensions in {@link TestHooks#failingWrites} fail, and closing the
+ * Test fault injection: region writes of the chunks in {@link TestHooks#failingChunkWrites} fail, and closing the
  * region files of the dimensions in {@link TestHooks#failingCloses} fails after the real close (vanilla only logs both).
  */
 @Mixin(RegionFileStorage.class)
@@ -48,7 +48,7 @@ public abstract class RegionFileStorageTestMixin {
 
     @Inject(method = "write", at = @At("HEAD"))
     private void failWrite(ChunkPos pos, @Nullable CompoundTag value, CallbackInfo ci) throws IOException {
-        if (TestHooks.failingWrites.contains(this.info.dimension())) {
+        if (TestHooks.failingChunkWrites.contains(new TestHooks.FailingChunk(this.info.dimension(), pos))) {
             throw new IOException("deliberate test write failure in " + this.info.dimension().identifier());
         }
     }

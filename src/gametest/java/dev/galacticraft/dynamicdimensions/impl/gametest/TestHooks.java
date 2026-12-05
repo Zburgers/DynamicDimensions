@@ -30,6 +30,7 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.levelgen.FlatLevelSource;
 import net.minecraft.world.level.levelgen.flat.FlatLevelGeneratorSettings;
@@ -37,8 +38,12 @@ import org.jetbrains.annotations.ApiStatus;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.function.Consumer;
 
 /**
@@ -68,16 +73,32 @@ public final class TestHooks {
     /** Run (once) by a {@code ServerPlayConnectionEvents.JOIN} listener when the next player joins. */
     public static volatile @Nullable Consumer<MinecraftServer> onJoin;
 
-    /** Fault injection (test mixins): region file writes of these dimensions fail. */
-    public static final Set<ResourceKey<Level>> failingWrites = ConcurrentHashMap.newKeySet();
+    /** Fault injection (test mixins): region file writes of one chunk position of a dimension fail. */
+    public record FailingChunk(ResourceKey<Level> dimension, ChunkPos pos) {}
+    public static final Set<FailingChunk> failingChunkWrites = ConcurrentHashMap.newKeySet();
+
+    /**
+     * Fault injection (test mixin): saved data writes of one {@code SavedDataStorage} wait at their start until
+     * {@link #release} is opened ({@link #entered} opens when the first one starts), and fail while {@link #fail} is set.
+     * {@link #completed} records that one was written successfully.
+     */
+    public static final class SavedDataGate {
+        public final CountDownLatch entered = new CountDownLatch(1);
+        public final CountDownLatch release = new CountDownLatch(1);
+        public volatile boolean fail;
+        public volatile boolean completed;
+    }
+
+    /** Gates by {@code SavedDataStorage} (identity), so tests running in parallel do not interfere. */
+    public static final Map<Object, SavedDataGate> savedDataGates = Collections.synchronizedMap(new IdentityHashMap<>());
+
     /** Fault injection (test mixins): closing the region files of these dimensions fails after the real close. */
     public static final Set<ResourceKey<Level>> failingCloses = ConcurrentHashMap.newKeySet();
     /** Fault injection (test mixins): the chunk systems of these dimensions always report pending work. */
     public static final Set<ResourceKey<Level>> stuckChunkSystems = ConcurrentHashMap.newKeySet();
 
     /** Run (once) by a {@code DimensionRemovedCallback} when the dimension with this id is removed. */
-    public static volatile @Nullable Identifier onRemovedTarget;
-    public static volatile @Nullable Consumer<ServerLevel> onRemoved;
+    public static final Map<Identifier, Consumer<ServerLevel>> removalHooks = new ConcurrentHashMap<>();
 
     private TestHooks() {}
 
@@ -108,12 +129,8 @@ public final class TestHooks {
     }
 
     static void onDimensionRemoved(ResourceKey<Level> key, ServerLevel level) {
-        Consumer<ServerLevel> hook = onRemoved;
-        if (hook != null && key.identifier().equals(onRemovedTarget)) {
-            onRemoved = null;
-            onRemovedTarget = null;
-            hook.accept(level);
-        }
+        Consumer<ServerLevel> hook = removalHooks.remove(key.identifier());
+        if (hook != null) hook.accept(level);
     }
 
     static void onDimensionAdded(ResourceKey<Level> key, ServerLevel level) {

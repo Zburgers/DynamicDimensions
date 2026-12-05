@@ -51,6 +51,7 @@ import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.structure.StructureSet;
 import org.joml.Vector3f;
 import net.minecraft.core.registries.Registries;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtOps;
 import net.minecraft.nbt.Tag;
 import net.minecraft.gametest.framework.GameTestHelper;
@@ -63,6 +64,7 @@ import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.chunk.ChunkGenerator;
+import net.minecraft.world.level.chunk.storage.IOWorker;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.dimension.LevelStem;
 import net.minecraft.world.level.levelgen.FlatLevelSource;
@@ -73,6 +75,18 @@ import org.apache.commons.io.FileUtils;
 import org.jetbrains.annotations.ApiStatus;
 import org.jetbrains.annotations.NotNull;
 
+import dev.galacticraft.dynamicdimensions.impl.registry.RegistryUtil;
+import dev.galacticraft.dynamicdimensions.impl.storage.LevelStorageGuard;
+import io.netty.buffer.Unpooled;
+import net.minecraft.network.RegistryFriendlyByteBuf;
+import net.minecraft.network.VarInt;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.dimension.BuiltinDimensionTypes;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -1064,12 +1078,14 @@ public class DynamicDimensionsGametest {
         final MinecraftServer server = context.getLevel().getServer();
         final DynamicDimensionRegistry registry = DynamicDimensionRegistry.from(server);
         final Identifier id = id("fault_write_21");
+        final BlockPos changed = new BlockPos(1, 0, 1);
+        final TestHooks.FailingChunk failing = new TestHooks.FailingChunk(key(id), ChunkPos.containing(changed));
         createAndSave(context, server, id, level -> {
-            level.setBlock(new BlockPos(1, 0, 1), Blocks.DIAMOND_BLOCK.defaultBlockState(), 3); // unsaved change
-            TestHooks.failingWrites.add(key(id));
+            level.setBlock(changed, Blocks.DIAMOND_BLOCK.defaultBlockState(), 3);
+            TestHooks.failingChunkWrites.add(failing);
             context.assertTrue(registry.deleteDynamicDimension(id, TO_OVERWORLD), "queue delete " + id);
             context.runAfterDelay(1, () -> {
-                TestHooks.failingWrites.remove(key(id));
+                TestHooks.failingChunkWrites.remove(failing);
                 assertLoaded(context, server, id);
                 context.assertTrue(server.getLevel(key(id)) == level, "the same level should stay loaded after a failed write");
                 context.assertTrue(hasRegionFile(dimensionDir(server, id)), "the files of " + id + " must survive");
@@ -1120,14 +1136,13 @@ public class DynamicDimensionsGametest {
         context.runAfterDelay(1, () -> {
             ServerLevel level = server.getLevel(key(id));
             FakePlayer intruder = FakePlayer.get(level, new GameProfile(UUID.nameUUIDFromBytes("dynamicdimensions-intruder".getBytes()), "dd_intruder"));
-            TestHooks.onRemovedTarget = id;
-            TestHooks.onRemoved = removed -> {
+            TestHooks.removalHooks.put(id, removed -> {
                 intruder.snapTo(0.5, -60, 0.5);
                 removed.addNewPlayer(intruder);
-            };
+            });
             context.assertTrue(DynamicDimensionRegistry.from(server).deleteDynamicDimension(id, TO_OVERWORLD), "delete " + id);
             context.runAfterDelay(1, () -> {
-                context.assertTrue(TestHooks.onRemoved == null, "the removal callback should have run");
+                context.assertFalse(TestHooks.removalHooks.containsKey(id), "the removal callback should have run");
                 assertGone(context, server, id);
                 context.assertTrue(intruder.level() == server.overworld(), "the intruder should be in the overworld, was in " + intruder.level().dimension());
                 context.assertTrue(!level.players().contains(intruder), "the removed level must not track the intruder");
@@ -1205,7 +1220,9 @@ public class DynamicDimensionsGametest {
                     // the dimensions are removed, but their files are not deleted
                     context.assertTrue(server.getLevel(key(deep)) == null && !registry.anyDimensionExists(deep), deep + " should be removed");
                     context.assertFalse(registry.canCreateDimension(deep), "the kept, unverifiable directory of " + deep + " must not be reused");
-                    assertGone(context, server, linked);
+                    context.assertTrue(server.getLevel(key(linked)) == null && !registry.anyDimensionExists(linked), linked + " should be removed");
+                    // the kept directory still contains the link: loading or creating there is refused until it is gone
+                    context.assertFalse(registry.canCreateDimension(linked), "the kept directory of " + linked + " contains a link and must not be reused");
                     context.assertTrue(Files.isRegularFile(deepFile), "data below the depth limit must survive");
                     context.assertTrue(dimensionDir(server, deep).isDirectory(), "the directory of " + deep + " must be kept");
                     context.assertTrue(Files.isSymbolicLink(link), "the link must survive");
@@ -1222,9 +1239,436 @@ public class DynamicDimensionsGametest {
                     deleteDir(context, dimensionDir(server, linked));
                 }
                 context.assertTrue(registry.canCreateDimension(deep), deep + " should be creatable once its directory is gone");
+                assertGone(context, server, linked);
                 context.succeed();
             });
         });
+    }
+
+    // ---------------------------------------------------------------- third review pass
+
+    /**
+     * Saved data written asynchronously before the removal (an autosave, here a dirty raids file whose write is held
+     * back) is waited for: {@code ServerLevel#save} does not wait for it because nothing is dirty any more.
+     */
+    @GameTest(maxTicks = MAX_TICKS)
+    public void queuedSavedDataWriteIsAwaited(@NotNull GameTestHelper context) {
+        assertRemovalWaitsForSavedData(context, id("saved_wait_31"), false);
+    }
+
+    @GameTest(maxTicks = MAX_TICKS)
+    public void savedDataQueuedByRemovalCallbackIsAwaited(@NotNull GameTestHelper context) {
+        assertRemovalWaitsForSavedData(context, id("callback_saved_wait_31"), true);
+    }
+
+    private static void assertRemovalWaitsForSavedData(GameTestHelper context, Identifier id, boolean duringRemoval) {
+        final MinecraftServer server = context.getLevel().getServer();
+        final DynamicDimensionRegistry registry = DynamicDimensionRegistry.from(server);
+        createAndSave(context, server, id, level -> {
+            TestHooks.SavedDataGate gate = new TestHooks.SavedDataGate();
+            Runnable queue = () -> {
+                TestHooks.savedDataGates.put(level.getDataStorage(), gate);
+                level.getRaids().setDirty();
+                level.getDataStorage().scheduleSave();
+            };
+            if (duringRemoval) {
+                TestHooks.removalHooks.put(id, removed -> queue.run());
+            } else {
+                queue.run();
+            }
+            Thread releaser = new Thread(() -> {
+                try {
+                    if (gate.entered.await(10, TimeUnit.SECONDS)) Thread.sleep(500);
+                } catch (InterruptedException ignored) {
+                } finally {
+                    gate.release.countDown();
+                }
+            }, "dynamicdimensions-test-releaser");
+            releaser.setDaemon(true);
+            releaser.start();
+            context.assertTrue(registry.unloadDynamicDimension(id, TO_OVERWORLD), "queue unload " + id);
+            context.runAfterDelay(1, () -> {
+                // the write is held for 500 ms after it started, longer than a tick: it can only have completed by now
+                // if the removal waited for it
+                boolean written = gate.completed;
+                TestHooks.removalHooks.remove(id);
+                TestHooks.savedDataGates.remove(level.getDataStorage());
+                gate.release.countDown();
+                context.assertTrue(gate.entered.getCount() == 0, "the held raids write should have started");
+                context.assertTrue(server.getLevel(key(id)) == null, id + " should be unloaded once its write finished");
+                context.assertTrue(written, "the queued saved data write must finish before the dimension is dropped");
+                context.assertTrue(new File(dimensionDir(server, id), "data/minecraft/raids.dat").isFile(), "the raids data should be on disk");
+                deleteDir(context, dimensionDir(server, id));
+                context.succeed();
+            });
+        });
+    }
+
+    @GameTest(maxTicks = MAX_TICKS)
+    public void failedChunkSerializationBlocksRemovalUntilRewritten(@NotNull GameTestHelper context) {
+        MinecraftServer server = context.getLevel().getServer();
+        DynamicDimensionRegistry registry = DynamicDimensionRegistry.from(server);
+        Identifier id = id("failed_serialize_31");
+        ChunkPos failed = new ChunkPos(80, 80);
+        ChunkPos unrelated = new ChunkPos(81, 80);
+        createAndSave(context, server, id, level -> {
+            IOWorker worker = (IOWorker) level.getChunkSource().chunkMap.chunkScanner();
+            IllegalStateException failure = new IllegalStateException("deliberate test chunk serialization failure");
+            var olderData = new CompletableFuture<CompoundTag>().orTimeout(5, TimeUnit.SECONDS);
+            var olderWrite = worker.store(failed, olderData::join);
+            var failedWrite = worker.store(failed, () -> {
+                throw failure;
+            });
+            // Both stores are queued before the worker can process the earlier snapshot.
+            olderData.complete(new CompoundTag());
+            Throwable cause = failedWrite.orTimeout(5, TimeUnit.SECONDS).handle((ignored, error) -> error).join();
+            context.assertTrue(cause == failure || (cause != null && cause.getCause() == failure),
+                    "the write future must report the serialization failure");
+            olderWrite.orTimeout(5, TimeUnit.SECONDS).join();
+            worker.store(unrelated, new CompoundTag()).join();
+            context.assertTrue(registry.unloadDynamicDimension(id, TO_OVERWORLD), "queue unload " + id);
+            context.runAfterDelay(1, () -> {
+                context.assertTrue(server.getLevel(key(id)) == level, "older or unrelated writes must not clear the serialization failure");
+                worker.store(failed, new CompoundTag()).join();
+                context.assertTrue(registry.deleteDynamicDimension(id, TO_OVERWORLD), "retry after a matching successful write");
+                context.runAfterDelay(1, () -> {
+                    assertGone(context, server, id);
+                    context.succeed();
+                });
+            });
+        });
+    }
+
+    /**
+     * A saved data write that failed before the removal aborts it while the data cannot be written again; once it
+     * can, the removal writes it and proceeds.
+     */
+    @GameTest(maxTicks = MAX_TICKS)
+    public void failedSavedDataWriteAbortsRemoval(@NotNull GameTestHelper context) {
+        final MinecraftServer server = context.getLevel().getServer();
+        final DynamicDimensionRegistry registry = DynamicDimensionRegistry.from(server);
+        final Identifier id = id("saved_fail_31");
+        createAndSave(context, server, id, level -> {
+            TestHooks.SavedDataGate gate = new TestHooks.SavedDataGate();
+            gate.fail = true;
+            gate.release.countDown();
+            TestHooks.savedDataGates.put(level.getDataStorage(), gate);
+            level.getRaids().setDirty();
+            level.getDataStorage().scheduleSave().join();
+            context.assertFalse(LevelStorageGuard.of(level).failures().isEmpty(), "the failed raids write should be recorded");
+            context.assertTrue(registry.unloadDynamicDimension(id, TO_OVERWORLD), "queue unload " + id);
+            context.runAfterDelay(1, () -> {
+                TestHooks.savedDataGates.remove(level.getDataStorage());
+                context.assertTrue(server.getLevel(key(id)) == level, id + " must stay loaded while its saved data cannot be written");
+                context.assertFalse(((DynamicDimensionRegistryImpl) registry).isQuarantined(key(id)), id + " must not be quarantined");
+                context.assertTrue(registry.unloadDynamicDimension(id, TO_OVERWORLD), "queue unload " + id + " once writes work");
+                context.runAfterDelay(1, () -> {
+                    context.assertTrue(server.getLevel(key(id)) == null, id + " should be unloaded after the rewrite");
+                    context.assertTrue(new File(dimensionDir(server, id), "data/minecraft/raids.dat").isFile(), "the raids data should have been written again");
+                    deleteDir(context, dimensionDir(server, id));
+                    context.succeed();
+                });
+            });
+        });
+    }
+
+    /**
+     * A failed chunk write stays outstanding after a later, unrelated successful write (vanilla marks the chunk saved
+     * before writing it, so it is never saved again): the removal refuses until the retained chunk data is rewritten,
+     * and the rewritten chunk is on disk afterwards.
+     */
+    @GameTest(maxTicks = MAX_TICKS)
+    public void failedChunkWriteBlocksRemovalUntilRewritten(@NotNull GameTestHelper context) {
+        final MinecraftServer server = context.getLevel().getServer();
+        final DynamicDimensionRegistry registry = DynamicDimensionRegistry.from(server);
+        final Identifier id = id("chunk_fail_31");
+        final BlockPos inA = new BlockPos(1, 0, 1);
+        final BlockPos inB = new BlockPos(40, 0, 1);
+        final TestHooks.FailingChunk failing = new TestHooks.FailingChunk(key(id), ChunkPos.containing(inA));
+        createAndSave(context, server, id, level -> {
+            TestHooks.failingChunkWrites.add(failing);
+            level.setBlock(inA, Blocks.DIAMOND_BLOCK.defaultBlockState(), 3);
+            saveIgnoringFailures(level); // chunk A fails (vanilla logs it; a flush waiting for it may throw)
+            level.setBlock(inB, Blocks.GOLD_BLOCK.defaultBlockState(), 3);
+            saveIgnoringFailures(level); // chunk B is written; chunk A was marked saved and is not written again
+            context.assertFalse(LevelStorageGuard.of(level).failures().isEmpty(), "the failed write of chunk A must stay outstanding after a later successful write");
+            context.assertTrue(registry.unloadDynamicDimension(id, TO_OVERWORLD), "queue unload " + id);
+            context.runAfterDelay(1, () -> {
+                context.assertTrue(server.getLevel(key(id)) == level, id + " must stay loaded while chunk A cannot be written");
+                context.assertFalse(((DynamicDimensionRegistryImpl) registry).isQuarantined(key(id)), id + " must not be quarantined");
+                TestHooks.failingChunkWrites.remove(failing);
+                context.assertTrue(registry.unloadDynamicDimension(id, TO_OVERWORLD), "queue unload " + id + " once writes work");
+                context.runAfterDelay(1, () -> {
+                    context.assertTrue(server.getLevel(key(id)) == null, id + " should be unloaded after chunk A was rewritten");
+                    ServerLevel reloaded = registry.loadDynamicDimension(id, flatGenerator(server), createDimensionType(server));
+                    context.assertTrue(reloaded != null, "reload " + id);
+                    context.runAfterDelay(1, () -> {
+                        ServerLevel loaded = server.getLevel(key(id));
+                        context.assertTrue(loaded != null, id + " should be loaded again");
+                        context.assertTrue(loaded.getBlockState(inA).is(Blocks.DIAMOND_BLOCK), "the rewritten chunk A must contain the block placed before the failure");
+                        context.assertTrue(loaded.getBlockState(inB).is(Blocks.GOLD_BLOCK), "chunk B must be saved");
+                        context.assertTrue(registry.deleteDynamicDimension(id, TO_OVERWORLD), "cleanup " + id);
+                        context.runAfterDelay(1, () -> {
+                            assertGone(context, server, id);
+                            context.succeed();
+                        });
+                    });
+                });
+            });
+        });
+    }
+
+    /**
+     * Ids of other dimensions are compared by the directory they really use: a level stem registered (by another mod
+     * or a datapack) under a non-canonical id ({@code .}, {@code ..}, a trailing dot) still owns that directory, and
+     * a retired (removed) dimension's directory is not nested into.
+     */
+    @GameTest(maxTicks = MAX_TICKS)
+    public void aliasedStorageIdsConflict(@NotNull GameTestHelper context) {
+        final MinecraftServer server = context.getLevel().getServer();
+        final DynamicDimensionRegistry registry = DynamicDimensionRegistry.from(server);
+        final Registry<LevelStem> stems = server.registryAccess().lookupOrThrow(Registries.LEVEL_STEM);
+        final Holder<DimensionType> overworldType = server.registryAccess().lookupOrThrow(Registries.DIMENSION_TYPE).getOrThrow(BuiltinDimensionTypes.OVERWORLD);
+        final Map<Identifier, Identifier> aliases = Map.of(
+                id("alias_31/./y"), id("alias_31/y"),
+                id("alias2_31/q/../y"), id("alias2_31/y"),
+                id("alias3_31//y"), id("alias3_31/y"),
+                id("alias4_31/y."), id("alias4_31/y"));
+        List<Identifier> registered = new ArrayList<>();
+        try {
+            for (Map.Entry<Identifier, Identifier> alias : aliases.entrySet()) {
+                RegistryUtil.registerUnfreeze(stems, alias.getKey(), new LevelStem(overworldType, flatGenerator(server)));
+                registered.add(alias.getKey());
+                Identifier canonical = alias.getValue();
+                context.assertFalse(registry.canCreateDimension(canonical), canonical + " must conflict with the stem " + alias.getKey());
+                context.assertTrue(TestHooks.create(server, canonical) == null, "creating " + canonical + " must fail");
+                context.assertTrue(registry.loadDynamicDimension(canonical, flatGenerator(server), createDimensionType(server)) == null, "loading " + canonical + " must fail");
+                Identifier inside = canonical.withSuffix("/z");
+                context.assertFalse(registry.canCreateDimension(inside), inside + " must not be created inside the directory of " + alias.getKey());
+                Identifier above = Identifier.fromNamespaceAndPath(canonical.getNamespace(), canonical.getPath().substring(0, canonical.getPath().indexOf('/')));
+                context.assertFalse(registry.canCreateDimension(above), above + " must not contain the directory of " + alias.getKey());
+            }
+        } finally {
+            for (Identifier alias : registered) RegistryUtil.unregister(stems, alias);
+        }
+        context.assertTrue(registry.canCreateDimension(id("alias_31/y")), "alias_31/y is free once the aliasing stem is gone");
+
+        Identifier linked = id("known_link_alias_31");
+        Identifier owner = id("known_link_owner_31");
+        Path link = dimensionDir(server, linked).toPath();
+        Path ownerDir = dimensionDir(server, owner).toPath();
+        try {
+            Files.createDirectories(ownerDir);
+            Path marker = Files.writeString(ownerDir.resolve("marker"), "keep");
+            Files.createSymbolicLink(link, ownerDir.toAbsolutePath());
+            RegistryUtil.registerUnfreeze(stems, linked, new LevelStem(overworldType, flatGenerator(server)));
+            context.assertTrue(TestHooks.create(server, owner) == null, "a registered dimension already uses this directory through a link");
+            context.assertTrue(Files.isRegularFile(marker), "the shared directory must not be deleted");
+        } catch (IOException e) {
+            throw context.assertionException("test setup failed: " + e);
+        } finally {
+            RegistryUtil.unregister(stems, linked);
+            try {
+                Files.deleteIfExists(link);
+            } catch (IOException e) {
+                throw context.assertionException("test cleanup failed: " + e);
+            }
+            deleteDir(context, ownerDir.toFile());
+        }
+
+        // a retired dimension: its own id can be reused, but nothing may nest into or around its directory
+        final Identifier retired = id("retired_31");
+        createAndCheck(context, server, retired);
+        context.runAfterDelay(1, () -> {
+            context.assertTrue(registry.deleteDynamicDimension(retired, TO_OVERWORLD), "delete " + retired);
+            context.runAfterDelay(1, () -> {
+                assertGone(context, server, retired);
+                context.assertTrue(((DynamicDimensionRegistryImpl) registry).isTypeRetired(retired), retired + " should be retired");
+                context.assertFalse(registry.canCreateDimension(retired.withSuffix("/x")), "a dimension must not be created inside a retired dimension's directory");
+                context.succeed();
+            });
+        });
+    }
+
+    /**
+     * The whole storage tree is verified before a dimension is loaded or created: a linked data folder ({@code region})
+     * or a link inside one ({@code entities}, {@code data}) refuses the load and keeps everything.
+     */
+    @GameTest(maxTicks = MAX_TICKS)
+    public void linkedDataFoldersAreRefused(@NotNull GameTestHelper context) {
+        final MinecraftServer server = context.getLevel().getServer();
+        final DynamicDimensionRegistry registry = DynamicDimensionRegistry.from(server);
+        final Identifier region = id("link_region_31");
+        final Identifier entities = id("link_entities_31");
+        final Identifier data = id("link_data_31");
+        List<Path> links = new ArrayList<>();
+        Path target = null;
+        try {
+            target = Files.createTempDirectory("dynamicdimensions-data-link");
+            Path keep = Files.writeString(target.resolve("r.0.0.mca"), "must survive");
+
+            Path regionDir = dimensionDir(server, region).toPath();
+            deleteDir(context, regionDir.toFile());
+            Files.createDirectories(regionDir);
+            links.add(Files.createSymbolicLink(regionDir.resolve("region"), target));
+
+            Path entitiesDir = dimensionDir(server, entities).toPath();
+            deleteDir(context, entitiesDir.toFile());
+            Files.createDirectories(entitiesDir.resolve("entities"));
+            links.add(Files.createSymbolicLink(entitiesDir.resolve("entities/r.0.0.mca"), keep));
+
+            Path dataDir = dimensionDir(server, data).toPath();
+            deleteDir(context, dataDir.toFile());
+            Files.createDirectories(dataDir.resolve("data"));
+            Files.writeString(dataDir.resolve("data/plain.dat"), "plain file");
+            links.add(Files.createSymbolicLink(dataDir.resolve("data/raids.dat"), keep));
+
+            for (Identifier id : List.of(region, entities, data)) {
+                context.assertFalse(registry.canCreateDimension(id), id + " must be refused: its storage tree contains a link");
+                context.assertTrue(registry.loadDynamicDimension(id, flatGenerator(server), createDimensionType(server)) == null, "loading " + id + " must fail");
+                context.assertTrue(TestHooks.create(server, id) == null, "creating " + id + " must fail");
+                context.assertFalse(registry.anyDimensionExists(id), "refused " + id + " must not register anything");
+            }
+            for (Path link : links) context.assertTrue(Files.isSymbolicLink(link), "the link " + link + " must be kept");
+            context.assertTrue(Files.isRegularFile(keep), "the data behind the links must survive");
+            context.assertTrue(Files.isRegularFile(dataDir.resolve("data/plain.dat")), "the dimension's own data must be kept");
+        } catch (IOException e) {
+            throw context.assertionException("test setup failed: " + e);
+        } finally {
+            // vanilla refuses to start a world that contains symlinks: always remove them
+            for (Path link : links) {
+                try {
+                    Files.deleteIfExists(link);
+                } catch (IOException ignored) {
+                }
+            }
+            try {
+                if (target != null) FileUtils.deleteDirectory(target.toFile());
+            } catch (IOException ignored) {
+            }
+            deleteDir(context, dimensionDir(server, region));
+            deleteDir(context, dimensionDir(server, entities));
+            deleteDir(context, dimensionDir(server, data));
+        }
+        context.assertTrue(registry.canCreateDimension(region), region + " is free once the link is gone");
+        context.succeed();
+    }
+
+    /**
+     * Network threads encode dimension type holders (login, respawn) while the server thread rebinds retired entries:
+     * the encoded raw id never changes and encoding never fails.
+     */
+    @GameTest(maxTicks = MAX_TICKS)
+    public void rebindDoesNotRaceHolderEncoding(@NotNull GameTestHelper context) {
+        final MinecraftServer server = context.getLevel().getServer();
+        final DynamicDimensionRegistry registry = DynamicDimensionRegistry.from(server);
+        final Identifier id = id("rebind_race_31");
+        final Registry<DimensionType> types = server.registryAccess().lookupOrThrow(Registries.DIMENSION_TYPE);
+        createAndCheck(context, server, id);
+        context.runAfterDelay(1, () -> {
+            Holder.Reference<DimensionType> holder = types.getOrThrow(ResourceKey.create(Registries.DIMENSION_TYPE, id));
+            DimensionType original = holder.value();
+            int expected = types.getId(original);
+            DimensionType[] copies = {createDimensionType(server), createDimensionType(server)};
+            AtomicBoolean stop = new AtomicBoolean();
+            AtomicInteger encoded = new AtomicInteger();
+            AtomicReference<String> failure = new AtomicReference<>();
+            Thread encoder = new Thread(() -> {
+                while (!stop.get() && failure.get() == null) {
+                    RegistryFriendlyByteBuf buf = new RegistryFriendlyByteBuf(Unpooled.buffer(), server.registryAccess());
+                    try {
+                        DimensionType.STREAM_CODEC.encode(buf, holder);
+                        int id1 = VarInt.read(buf);
+                        if (id1 != expected) failure.compareAndSet(null, "encoded raw id " + id1 + ", expected " + expected);
+                        encoded.incrementAndGet();
+                    } catch (RuntimeException e) {
+                        failure.compareAndSet(null, e.toString());
+                    } finally {
+                        buf.release();
+                    }
+                }
+            }, "dynamicdimensions-test-encoder");
+            encoder.setDaemon(true);
+            encoder.start();
+            try {
+                for (int i = 0; i < 20_000 && failure.get() == null; i++) {
+                    DimensionTypeMirror.rebind(types, id, copies[i & 1]);
+                }
+            } finally {
+                stop.set(true);
+                try {
+                    encoder.join(5000);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                DimensionTypeMirror.rebind(types, id, original);
+            }
+            context.assertTrue(failure.get() == null, "holder encoding raced the rebind: " + failure.get());
+            context.assertTrue(encoded.get() > 0, "the encoder should have run");
+            context.assertValueEqual(types.getId(original), expected, "raw id after rebinding back");
+            assertLoaded(context, server, id);
+            context.assertTrue(registry.deleteDynamicDimension(id, TO_OVERWORLD), "cleanup " + id);
+            context.runAfterDelay(1, () -> {
+                assertGone(context, server, id);
+                context.succeed();
+            });
+        });
+    }
+
+    /**
+     * New dimension type ids are refused once the join-time sync payload would exceed its budget (retired types keep
+     * their entry until a restart); reusing a retired id keeps its slot and is still allowed.
+     */
+    @GameTest(maxTicks = MAX_TICKS)
+    public void syncBudgetLimitsNewTypeIds(@NotNull GameTestHelper context) {
+        final MinecraftServer server = context.getLevel().getServer();
+        final DynamicDimensionRegistry registry = DynamicDimensionRegistry.from(server);
+        final DynamicDimensionRegistryImpl impl = (DynamicDimensionRegistryImpl) registry;
+        final Identifier a = id("budget_a_31");
+        final Identifier b = id("budget_b_31");
+        deleteDir(context, dimensionDir(server, a));
+        // everything runs synchronously, so tests running in parallel never see the lowered budget
+        DimensionType typeA = createDimensionType(server);
+        int previous = DynamicDimensionRegistryImpl.setSyncBudgetBytes(impl.estimateSyncSize(a, typeA));
+        try {
+            context.assertTrue(registry.createDynamicDimension(a, flatGenerator(server), typeA) != null, a + " fits the budget exactly");
+            context.assertFalse(registry.canCreateDimension(b), "a new id over the budget must be refused");
+            context.assertTrue(TestHooks.create(server, b) == null, "creating " + b + " over the budget must fail");
+            context.assertFalse(registry.anyDimensionExists(b), "the refused " + b + " must not register anything");
+        } finally {
+            DynamicDimensionRegistryImpl.setSyncBudgetBytes(previous);
+        }
+        context.runAfterDelay(1, () -> {
+            assertLoaded(context, server, a);
+            context.assertTrue(registry.deleteDynamicDimension(a, TO_OVERWORLD), "delete " + a);
+            context.runAfterDelay(1, () -> {
+                assertGone(context, server, a);
+                int before = DynamicDimensionRegistryImpl.setSyncBudgetBytes(impl.estimateSyncSize(b, null) - 1);
+                try {
+                    context.assertFalse(registry.canCreateDimension(b), "a new id over the budget must be refused");
+                    context.assertTrue(registry.canCreateDimension(a), "the retired id " + a + " keeps its slot and may be reused");
+                    context.assertTrue(registry.createDynamicDimension(a, flatGenerator(server), createDimensionType(server)) != null, "reusing " + a + " over the budget");
+                } finally {
+                    DynamicDimensionRegistryImpl.setSyncBudgetBytes(before);
+                }
+                context.runAfterDelay(1, () -> {
+                    assertLoaded(context, server, a);
+                    context.assertTrue(registry.deleteDynamicDimension(a, TO_OVERWORLD), "cleanup " + a);
+                    context.runAfterDelay(1, () -> {
+                        assertGone(context, server, a);
+                        context.succeed();
+                    });
+                });
+            });
+        });
+    }
+
+    private static void saveIgnoringFailures(ServerLevel level) {
+        try {
+            level.save(null, true, false);
+        } catch (RuntimeException e) {
+            Constants.LOGGER.info("expected save failure in {}: {}", level.dimension().identifier(), e.toString());
+        }
     }
 
     private static void command(GameTestHelper context, MinecraftServer server, String command) {

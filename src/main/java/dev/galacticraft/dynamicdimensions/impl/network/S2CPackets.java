@@ -22,6 +22,7 @@
 package dev.galacticraft.dynamicdimensions.impl.network;
 
 import dev.galacticraft.dynamicdimensions.impl.Constants;
+import io.netty.buffer.Unpooled;
 import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.minecraft.core.Registry;
@@ -254,6 +255,20 @@ public final class S2CPackets {
             return true;
         }
         return false;
+    }
+
+    /**
+     * @return the number of bytes {@link SyncDimensions#CODEC} encodes this payload to (the payload body, without
+     * the custom payload id and framing)
+     */
+    public static int encodedSyncSize(@NotNull RegistryAccess access, @NotNull List<Identifier> order, @NotNull Map<Identifier, DimensionType> types) {
+        RegistryFriendlyByteBuf buf = new RegistryFriendlyByteBuf(Unpooled.buffer(), access);
+        try {
+            SyncDimensions.CODEC.encode(buf, new SyncDimensions(order, types));
+            return buf.readableBytes();
+        } finally {
+            buf.release();
+        }
     }
 
     /** Dimension type registry of the given registries. */

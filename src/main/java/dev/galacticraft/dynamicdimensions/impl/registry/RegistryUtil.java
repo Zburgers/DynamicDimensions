@@ -24,6 +24,7 @@ package dev.galacticraft.dynamicdimensions.impl.registry;
 
 import com.mojang.serialization.Lifecycle;
 import dev.galacticraft.dynamicdimensions.impl.Constants;
+import dev.galacticraft.dynamicdimensions.impl.accessor.HolderIdSnapshot;
 import dev.galacticraft.dynamicdimensions.impl.mixin.MappedRegistryAccessor;
 import it.unimi.dsi.fastutil.objects.ObjectList;
 import net.minecraft.core.DefaultedMappedRegistry;
@@ -132,6 +133,7 @@ public final class RegistryUtil {
         if (accessor.isFrozen()) {
             accessor.setComponentLookup(new DataComponentLookup<>(byId));
         }
+        ((HolderIdSnapshot) registry).dynamicdimensions$refreshHolderIds();
     }
 
     public static <T> Holder.@NotNull Reference<T> registerUnfreeze(@NotNull Registry<T> registry, @NotNull Identifier id, @NotNull T value) {

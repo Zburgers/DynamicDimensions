@@ -28,12 +28,13 @@ import dev.galacticraft.dynamicdimensions.api.PlayerRemover;
 import dev.galacticraft.dynamicdimensions.api.event.DimensionAddedCallback;
 import dev.galacticraft.dynamicdimensions.api.event.DimensionRemovedCallback;
 import dev.galacticraft.dynamicdimensions.api.event.DynamicDimensionLoadCallback;
+import dev.galacticraft.dynamicdimensions.impl.accessor.HolderIdSnapshot;
 import dev.galacticraft.dynamicdimensions.impl.mixin.MinecraftServerAccessor;
 import dev.galacticraft.dynamicdimensions.impl.network.DimensionTypeMirror;
 import dev.galacticraft.dynamicdimensions.impl.network.S2CPackets;
 import dev.galacticraft.dynamicdimensions.impl.registry.RegistryUtil;
 import dev.galacticraft.dynamicdimensions.impl.storage.DimensionStorage;
-import dev.galacticraft.dynamicdimensions.impl.storage.StorageFailures;
+import dev.galacticraft.dynamicdimensions.impl.storage.LevelStorageGuard;
 import net.minecraft.core.Holder;
 import net.minecraft.core.Registry;
 import net.minecraft.core.registries.Registries;
@@ -50,6 +51,7 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.TicketStorage;
 import net.minecraft.world.level.biome.BiomeManager;
 import net.minecraft.world.level.chunk.ChunkGenerator;
+import net.minecraft.world.level.dimension.BuiltinDimensionTypes;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.dimension.LevelStem;
 import net.minecraft.world.level.storage.DerivedLevelData;
@@ -89,6 +91,14 @@ public class DynamicDimensionRegistryImpl implements DynamicDimensionRegistry {
      * unload is aborted instead (the level stays loaded). A normal flush takes a few milliseconds.
      */
     static final long MAX_FLUSH_NANOS = TimeUnit.SECONDS.toNanos(10);
+    /**
+     * Largest encoded size, in bytes, the join-time {@link S2CPackets.SyncDimensions} payload may grow to through a new
+     * dimension type id. Retired types keep their registry entry (and their place in the payload) until the server
+     * restarts, so unbounded creation of unique ids would eventually make the payload exceed the 1 MiB custom payload
+     * limit and nobody could join. Half of the limit leaves room for packet framing and other registry sync data.
+     */
+    public static final int DEFAULT_SYNC_BUDGET_BYTES = 512 * 1024;
+    private static volatile int syncBudgetBytes = DEFAULT_SYNC_BUDGET_BYTES;
     private static final long FLUSH_SLICE_NANOS = TimeUnit.MILLISECONDS.toNanos(1);
 
     /**
@@ -154,6 +164,8 @@ public class DynamicDimensionRegistryImpl implements DynamicDimensionRegistry {
         this.server = server;
         this.dimTypes = server.registries().compositeAccess().lookupOrThrow(Registries.DIMENSION_TYPE);
         this.stems = server.registries().compositeAccess().lookupOrThrow(Registries.LEVEL_STEM);
+        // packets encode dimension type holders on network threads while retired entries are rebound on this one
+        ((HolderIdSnapshot) this.dimTypes).dynamicdimensions$enableHolderIdSnapshot();
     }
 
     // ---------------------------------------------------------------- server hooks (MinecraftServerMixin)
@@ -360,7 +372,54 @@ public class DynamicDimensionRegistryImpl implements DynamicDimensionRegistry {
         if (type != null && this.dimTypes.stream().anyMatch(t -> t == type)) {
             return "this DimensionType instance is already registered under another id; pass a new DimensionType instance";
         }
+        String budgetProblem = this.findSyncBudgetProblem(id, type);
+        if (budgetProblem != null) return budgetProblem;
         return DimensionStorage.findProblem(this.storage(), key, this.otherKnownKeys(key));
+    }
+
+    /**
+     * Test hook: replaces the sync payload budget.
+     *
+     * @return the previous budget
+     */
+    public static int setSyncBudgetBytes(int bytes) {
+        int previous = syncBudgetBytes;
+        syncBudgetBytes = bytes;
+        return previous;
+    }
+
+    /**
+     * A new dimension type id adds an entry to the join-time sync payload until the server restarts (retired types
+     * stay registered). A replacement keeps its slot, but its new definition still has to fit.
+     */
+    private @Nullable String findSyncBudgetProblem(@NotNull Identifier id, @Nullable DimensionType type) {
+        if (type == null && this.retiredTypes.contains(id)) return null;
+        int size;
+        try {
+            size = this.estimateSyncSize(id, type);
+        } catch (RuntimeException e) {
+            Constants.LOGGER.warn("Could not estimate the dimension sync size for {}", id, e);
+            return "the size of the dimension type sync could not be estimated: " + e;
+        }
+        int budget = syncBudgetBytes;
+        if (size > budget) {
+            return "the join-time dimension type sync would grow to " + size + " bytes (budget " + budget + "); reuse a removed dimension's id or restart the server";
+        }
+        return null;
+    }
+
+    /** The encoded size of the sync payload a joining player would receive if {@code id} were registered with this type. */
+    public int estimateSyncSize(@NotNull Identifier id, @Nullable DimensionType type) {
+        List<Identifier> order = new ArrayList<>(DimensionTypeMirror.ids(this.dimTypes));
+        Map<Identifier, DimensionType> types = new LinkedHashMap<>();
+        for (Identifier owned : this.ownedTypes) {
+            DimensionType value = this.dimTypes.getValue(owned);
+            if (value != null) types.put(owned, value);
+        }
+        if (!order.contains(id)) order.add(id);
+        DimensionType value = type != null ? type : this.dimTypes.getValueOrThrow(BuiltinDimensionTypes.OVERWORLD);
+        types.put(id, value);
+        return S2CPackets.encodedSyncSize(this.server.registryAccess(), order, types);
     }
 
     private @NotNull Set<ResourceKey<Level>> otherKnownKeys(@NotNull ResourceKey<Level> self) {
@@ -371,6 +430,9 @@ public class DynamicDimensionRegistryImpl implements DynamicDimensionRegistry {
         keys.addAll(this.pendingCreation);
         keys.addAll(this.dynamicDimensions);
         keys.addAll(this.quarantined);
+        // dimension types this library registered, retired ones included: their dimension's files may still be on disk
+        // (unloaded, or removal failed after closing) and the id may be reused later
+        for (Identifier id : this.ownedTypes) keys.add(ResourceKey.create(Registries.DIMENSION, id));
         keys.remove(self);
         return keys;
     }
@@ -599,13 +661,15 @@ public class DynamicDimensionRegistryImpl implements DynamicDimensionRegistry {
      *     <li>evacuate players (the dimension stays loaded if any player cannot be moved out);</li>
      *     <li>deactivate tickets and flush the chunk system, bounded by {@link #MAX_FLUSH_NANOS} (on timeout the tickets
      *     are reactivated and the dimension stays loaded);</li>
-     *     <li>save; on an exception, or a write failure vanilla only logged (see {@link StorageFailures}), the dimension
-     *     stays loaded and nothing is deleted;</li>
+     *     <li>save, then wait for every pending write of the level (saved data, chunk, poi and entity storage, including
+     *     writes scheduled before the removal, see {@link LevelStorageGuard}); data whose write failed (now or earlier) is
+     *     written again once. On an exception, a timeout or a failure that is still outstanding the dimension stays
+     *     loaded and nothing is deleted;</li>
      *     <li>fire {@link DimensionRemovedCallback}, then check again that the level is empty (a callback may have moved
      *     a player in; anyone found is evacuated with {@link PlayerRemover#DEFAULT}, and if that fails the dimension
      *     stays loaded);</li>
-     *     <li>drop the level and close it (close saves once more; on an exception or a logged write/close failure the
-     *     dimension is quarantined: registry entries and files are kept);</li>
+     *     <li>drop the level and close it (close saves once more; on an exception or a write/close failure the dimension
+     *     is quarantined: clients are told the level is gone, but its registry entries and files are kept);</li>
      *     <li>unregister the level stem, retire the dimension type, tell clients, and delete the files if requested.</li>
      * </ol>
      *
@@ -623,7 +687,7 @@ public class DynamicDimensionRegistryImpl implements DynamicDimensionRegistry {
             return false;
         }
 
-        long failureMark = StorageFailures.mark();
+        LevelStorageGuard storage = LevelStorageGuard.of(level);
         boolean noSave = level.noSave;
         level.noSave = false;
         if (!this.flushChunkSystem(level)) {
@@ -633,17 +697,14 @@ public class DynamicDimensionRegistryImpl implements DynamicDimensionRegistry {
             return false;
         }
         try {
+            storage.recoverSavedDataChain();
             level.save(null, true, false);
         } catch (RuntimeException e) {
             restore(level, noSave);
             Constants.LOGGER.error("Removal of dynamic dimension {} aborted: saving failed; the dimension stays loaded and no files are deleted", key.identifier(), e);
             return false;
         }
-        if (this.storageFailedSince(failureMark, key)) {
-            restore(level, noSave);
-            Constants.LOGGER.error("Removal of dynamic dimension {} aborted: writing its data failed (see the errors above); the dimension stays loaded and no files are deleted", key.identifier());
-            return false;
-        }
+        if (!this.settleWrites(key, level, noSave, storage)) return false;
 
         DimensionRemovedCallback.invoke(key, level);
 
@@ -656,6 +717,9 @@ public class DynamicDimensionRegistryImpl implements DynamicDimensionRegistry {
             }
         }
 
+        // A removal listener can schedule asynchronous writes of its own.
+        if (!this.settleWrites(key, level, noSave, storage)) return false;
+
         Identifier typeId = level.dimensionTypeRegistration().unwrapKey().map(ResourceKey::identifier).orElse(null);
         this.levels().remove(key);
         this.dynamicDimensions.remove(key);
@@ -665,9 +729,16 @@ public class DynamicDimensionRegistryImpl implements DynamicDimensionRegistry {
         } catch (IOException | RuntimeException e) {
             closeFailure = e;
         }
-        if (closeFailure != null || this.storageFailedSince(failureMark, key)) {
+        List<String> closeProblems = storage.failures();
+        if (closeFailure != null || !closeProblems.isEmpty()) {
             this.quarantined.add(key);
-            Constants.LOGGER.error("Failed to save or close dynamic dimension {} while closing it. It is quarantined: its registry entries and files are kept and the id cannot be reused until the server restarts.", key.identifier(), closeFailure);
+            // The level is gone from the server: clients must drop its level key too. The dimension type, level stem
+            // and files are kept.
+            for (ServerPlayer player : this.syncedPlayers()) {
+                S2CPackets.sendRemoveDimension(player, key.identifier());
+            }
+            Constants.LOGGER.error("Failed to save or close dynamic dimension {} while closing it{}. It is quarantined: its registry entries and files are kept and the id cannot be reused until the server restarts.",
+                    key.identifier(), closeProblems.isEmpty() ? "" : " (" + String.join("; ", closeProblems) + ")", closeFailure);
             return false;
         }
 
@@ -687,8 +758,31 @@ public class DynamicDimensionRegistryImpl implements DynamicDimensionRegistry {
         activateSavedTickets(level);
     }
 
-    private boolean storageFailedSince(long mark, @NotNull ResourceKey<Level> key) {
-        return StorageFailures.failedSince(mark, key, this.storage().getDimensionPath(key));
+    private boolean settleWrites(ResourceKey<Level> key, ServerLevel level, boolean noSave, LevelStorageGuard storage) {
+        try {
+            String problem = finishWrites(storage);
+            if (problem == null) return true;
+            Constants.LOGGER.error("Removal of dynamic dimension {} aborted: {}; the dimension stays loaded and no files are deleted", key.identifier(), problem);
+        } catch (RuntimeException e) {
+            Constants.LOGGER.error("Removal of dynamic dimension {} aborted while settling pending writes; the dimension stays loaded and no files are deleted", key.identifier(), e);
+        }
+        restore(level, noSave);
+        return false;
+    }
+
+    /** Drains pending writes and retries failures once. Returns the reason for aborting, or null on success. */
+    private static @Nullable String finishWrites(@NotNull LevelStorageGuard storage) {
+        long deadline = Util.getNanos() + MAX_FLUSH_NANOS;
+        if (!storage.drain(deadline)) return "its pending writes did not finish within " + TimeUnit.NANOSECONDS.toMillis(MAX_FLUSH_NANOS) + " ms";
+        if (storage.failures().isEmpty()) return null;
+        try {
+            storage.retry();
+        } catch (RuntimeException e) {
+            Constants.LOGGER.error("Failed to write failed data again", e);
+        }
+        if (!storage.drain(deadline)) return "its pending writes did not finish within " + TimeUnit.NANOSECONDS.toMillis(MAX_FLUSH_NANOS) + " ms";
+        List<String> failures = storage.failures();
+        return failures.isEmpty() ? null : "writing its data failed and could not be repeated (" + String.join("; ", failures) + ")";
     }
 
     /**

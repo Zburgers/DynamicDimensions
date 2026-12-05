@@ -45,8 +45,8 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
-import java.util.stream.Stream;
 
 /**
  * Guards the on-disk storage of dynamic dimensions.
@@ -61,7 +61,12 @@ import java.util.stream.Stream;
  * drive: vanilla writes through it too). Below that root no path component may be a symbolic link, a Windows junction
  * or any other reparse point, and the directory must resolve to exactly the expected real path. Deletion first walks
  * the whole tree with the same rules and the same depth limit as validation, and deletes nothing unless every entry is
- * a plain file or directory: data that cannot be proven to belong to the dimension is kept.</p>
+ * a plain file or directory: data that cannot be proven to belong to the dimension is kept. The same walk runs before
+ * a dimension is created or loaded, so a linked data folder ({@code region}, {@code entities}, {@code poi},
+ * {@code data}) or a link anywhere below it is refused up front instead of being read or written through.</p>
+ *
+ * <p>Ids of other dimensions are compared by the directory they really resolve to, so a non-canonical id such as
+ * {@code ns:a/./b} (which only another mod or a datapack could have registered) still conflicts with {@code ns:a/b}.</p>
  */
 @ApiStatus.Internal
 public final class DimensionStorage {
@@ -107,8 +112,7 @@ public final class DimensionStorage {
         Path dir = resolved.dir;
         if (!Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) return true;
         try {
-            // first prove ownership of the whole tree, then delete it with the same checks (in case it changed meanwhile)
-            walk(dir, false);
+            // resolve verified the whole tree. Apply the same checks again as entries are deleted.
             walk(dir, true);
             return true;
         } catch (IOException | RuntimeException e) {
@@ -144,22 +148,7 @@ public final class DimensionStorage {
             return Resolved.problem("storage directory " + lexical + " is not where it is expected inside the dimensions folder");
         }
 
-        // 1. overlap with any other dimension the server knows about (loaded, pending creation or registered stem)
-        for (ResourceKey<Level> other : otherKeys) {
-            if (other.equals(key)) continue;
-            List<String> otherComponents = components(other.identifier());
-            if (otherComponents.equals(components)) {
-                return Resolved.problem("storage directory is shared with dimension " + other.identifier());
-            }
-            if (startsWith(otherComponents, components)) {
-                return Resolved.problem("storage directory contains the directory of dimension " + other.identifier());
-            }
-            if (startsWith(components, otherComponents)) {
-                return Resolved.problem("storage directory is inside the directory of dimension " + other.identifier());
-            }
-        }
-
-        // 2. the real root: everything below it is checked component by component
+        // The real world-wide root. Everything below it is checked component by component.
         Path root;
         try {
             root = Files.exists(dimensions) ? dimensions.toRealPath() : dimensions;
@@ -171,7 +160,10 @@ public final class DimensionStorage {
         }
         Path dir = resolveAll(root, components);
 
-        // 3. what is actually on disk: no links, junctions or files on the way down, no dimension data above us
+        String overlap = findOverlap(storage, dimensions, dir, components, key, otherKeys);
+        if (overlap != null) return Resolved.problem(overlap);
+
+        // No links, junctions or files on the way down, and no dimension data above us.
         Path current = root;
         boolean exists = true;
         for (int i = 0; i < components.size(); i++) {
@@ -197,7 +189,7 @@ public final class DimensionStorage {
         }
         if (!exists) return new Resolved(dir, null);
 
-        // 4. the directory must be exactly what it looks like (catches aliases the checks above cannot name)
+        // The directory must be exactly what it looks like (catches aliases the checks above cannot name).
         try {
             Path real = dir.toRealPath();
             if (!real.equals(dir)) {
@@ -207,16 +199,97 @@ public final class DimensionStorage {
             return Resolved.problem("could not resolve storage directory " + dir + ": " + e.getMessage());
         }
 
-        // 5. ... and no other dimension's data below us, as deep as deletion would reach
-        String nested = findNestedDimension(dir);
-        if (nested != null) return Resolved.problem(nested);
+        // Validate the entire tree, including the contents of region, entities, poi and data.
+        try {
+            walk(dir, false);
+        } catch (IOException e) {
+            return Resolved.problem("storage tree cannot be verified: " + e.getMessage());
+        }
         return new Resolved(dir, null);
+    }
+
+    private static @Nullable String findOverlap(LevelStorageSource.LevelStorageAccess storage, Path dimensions,
+                                                Path dir, List<String> components, ResourceKey<Level> key,
+                                                Collection<ResourceKey<Level>> otherKeys) {
+        List<String> effective = canonical(components);
+        for (ResourceKey<Level> other : otherKeys) {
+            if (other.equals(key)) continue;
+            Path otherPath = dimensionPath(storage, other);
+            List<String> otherComponents = effectiveComponents(otherPath, dimensions, other.identifier());
+            if (overlaps(effective, otherComponents)) {
+                return "storage directory overlaps the directory of dimension " + other.identifier();
+            }
+            if (otherPath == null) continue;
+            try {
+                // Vanilla and other mods may already have registered a dimension whose directory is a link.
+                Path real = otherPath.toRealPath();
+                if (real.startsWith(dir) || dir.startsWith(real)) {
+                    return "storage directory overlaps the resolved directory of dimension " + other.identifier();
+                }
+            } catch (NoSuchFileException ignored) {
+                // An absent directory can only be compared lexically.
+            } catch (IOException e) {
+                return "could not resolve the storage directory of dimension " + other.identifier() + ": " + e.getMessage();
+            }
+        }
+        return null;
+    }
+
+    private static @Nullable Path dimensionPath(LevelStorageSource.LevelStorageAccess storage, ResourceKey<Level> key) {
+        try {
+            return storage.getDimensionPath(key).toAbsolutePath();
+        } catch (RuntimeException ignored) {
+            // Vanilla rejects identifiers whose normalized path escapes the dimensions folder.
+            return null;
+        }
     }
 
     private static List<String> components(Identifier id) {
         List<String> list = new ArrayList<>();
         list.add(id.getNamespace());
         for (String segment : id.getPath().split("/", -1)) list.add(segment);
+        return list;
+    }
+
+    /**
+     * The path components, relative to the {@code dimensions} folder, of the directory the game really uses for
+     * {@code key}: {@code .}, {@code ..} and empty segments resolved the way the file system does, then
+     * {@link #canonical canonicalized}. Empty if the id resolves to the {@code dimensions} folder itself.
+     */
+    private static List<String> effectiveComponents(@Nullable Path path, Path dimensions, Identifier id) {
+        List<String> list = new ArrayList<>();
+        if (path != null) {
+            Path normalized = path.normalize();
+            if (normalized.startsWith(dimensions)) {
+                for (Path name : dimensions.relativize(normalized)) {
+                    String s = name.toString();
+                    if (!s.isEmpty()) list.add(s);
+                }
+                return canonical(list);
+            }
+        }
+        for (String component : components(id)) {
+            if (component.isEmpty() || component.equals(".")) continue;
+            if (component.equals("..")) {
+                if (!list.isEmpty()) list.remove(list.size() - 1);
+                continue;
+            }
+            list.add(component);
+        }
+        return canonical(list);
+    }
+
+    /**
+     * Normalizes names the way case-insensitive file systems that drop trailing dots and spaces (Windows) compare them,
+     * so aliases such as {@code a.} for {@code a} are detected on every platform.
+     */
+    private static List<String> canonical(List<String> components) {
+        List<String> list = new ArrayList<>(components.size());
+        for (String component : components) {
+            int end = component.length();
+            while (end > 0 && (component.charAt(end - 1) == '.' || component.charAt(end - 1) == ' ')) end--;
+            list.add(component.substring(0, end).toLowerCase(Locale.ROOT));
+        }
         return list;
     }
 
@@ -238,8 +311,9 @@ public final class DimensionStorage {
         return null;
     }
 
-    private static boolean startsWith(List<String> list, List<String> prefix) {
-        return list.size() > prefix.size() && list.subList(0, prefix.size()).equals(prefix);
+    private static boolean overlaps(List<String> first, List<String> second) {
+        int length = Math.min(first.size(), second.size());
+        return first.subList(0, length).equals(second.subList(0, length));
     }
 
     private static Path resolveAll(Path base, List<String> components) {
@@ -277,6 +351,10 @@ public final class DimensionStorage {
             @Override
             public @NotNull FileVisitResult preVisitDirectory(@NotNull Path directory, @NotNull BasicFileAttributes attrs) throws IOException {
                 check(directory, attrs);
+                if (!directory.equals(dir) && !RESERVED_SEGMENTS.contains(dir.relativize(directory).getName(0).toString())
+                        && looksLikeDimensionData(directory)) {
+                    throw new IOException("storage directory contains another dimension's data at " + directory);
+                }
                 return FileVisitResult.CONTINUE;
             }
 
@@ -296,50 +374,10 @@ public final class DimensionStorage {
         });
     }
 
-    private static boolean isPlainDirectory(Path path) throws IOException {
-        BasicFileAttributes attrs = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-        return attrs.isDirectory() && !attrs.isOther() && !attrs.isSymbolicLink();
-    }
-
     private static boolean looksLikeDimensionData(Path dir) {
         for (String name : RESERVED_SEGMENTS) {
-            if (Files.isDirectory(dir.resolve(name), LinkOption.NOFOLLOW_LINKS)) return true;
+            if (Files.exists(dir.resolve(name), LinkOption.NOFOLLOW_LINKS)) return true;
         }
         return false;
-    }
-
-    /**
-     * Looks for another dimension's data below {@code dir}, skipping {@code dir}'s own data folders. A tree deeper than
-     * {@link #MAX_DEPTH} cannot be verified and is reported as a problem.
-     */
-    private static @Nullable String findNestedDimension(Path dir) {
-        try (Stream<Path> children = Files.list(dir)) {
-            for (Path child : (Iterable<Path>) children::iterator) {
-                if (!isPlainDirectory(child)) continue; // links and junctions are not followed (deletion refuses them)
-                if (RESERVED_SEGMENTS.contains(child.getFileName().toString())) continue; // our own data
-                String found = scan(child, 1);
-                if (found != null) return found;
-            }
-        } catch (IOException e) {
-            return "could not inspect storage directory " + dir + ": " + e.getMessage();
-        }
-        return null;
-    }
-
-    private static @Nullable String scan(Path dir, int depth) throws IOException {
-        if (looksLikeDimensionData(dir)) {
-            return "storage directory contains another dimension's data at " + dir;
-        }
-        try (Stream<Path> children = Files.list(dir)) {
-            for (Path child : (Iterable<Path>) children::iterator) {
-                if (!isPlainDirectory(child)) continue;
-                if (depth + 1 > MAX_DEPTH) {
-                    return "storage directory is nested deeper than " + MAX_DEPTH + " levels at " + child + " and cannot be verified";
-                }
-                String found = scan(child, depth + 1);
-                if (found != null) return found;
-            }
-        }
-        return null;
     }
 }

@@ -67,17 +67,19 @@ stops paths from escaping `dimensions/`. `impl.storage.DimensionStorage` refuses
 - a namespace or path segment is not a portable file name (vanilla `FileUtil.isPathPartPortable`: a trailing `.`,
   which Windows silently drops, or a reserved device name such as `con`);
 - the directory equals, contains, or is inside the directory of any other dimension the server knows (loaded,
-  pending, or a registered stem);
+  pending, registered as a stem, quarantined, or retired). The check compares normalized paths and the real paths of
+  directories that exist. A non-canonical id registered elsewhere still owns its effective path;
 - a path component below the real `dimensions` root is a symbolic link, a Windows junction or reparse point, or not a
   directory, or the directory's real path differs from the expected path (any other alias);
+- the directory tree contains a link, junction, reparse point or special file, including inside `region`, `entities`,
+  `poi` and `data`;
 - a parent directory, or anything below the directory (scanned up to 32 levels), already holds another dimension's
   data, or the tree is deeper than 32 levels and cannot be verified.
 
-The `dimensions` root itself is resolved to its real path first, so a world whose `dimensions` folder is a symlink
-still works. Deletion uses the same depth limit as validation. It re-validates, then walks the tree twice without
-following links: the first walk verifies that every entry is a plain file or directory inside the directory and at
-most 32 levels deep, and the second deletes. A link, junction or overly deep tree found by the first walk aborts the
-delete before anything is removed.
+The resolved world-wide `dimensions` root is the storage boundary, so a world can keep that root on another drive.
+The same bounded tree walk validates the directory before creating, loading or deleting a level. Deletion makes a
+second pass with the same checks before removing entries. If validation fails, the server logs the reason and keeps
+the data.
 
 ### Removal procedure
 
@@ -89,16 +91,16 @@ and nothing is unregistered or deleted unless saving and closing are known to ha
    loaded.
 2. **Flush.** Deactivate tickets and flush the chunk system (tick, drain the chunk-source mailbox, run main-thread
    tasks through `managedBlock`), bounded to 10 s. On timeout the tickets are reactivated and the dimension stays loaded.
-3. **Save.** If saving throws, *or* a write fails that vanilla only logs, the dimension stays loaded and nothing is
-   unregistered or deleted. Vanilla swallows several storage errors (`IOWorker#runStore`,
-   `MinecraftServer#reportChunkSaveFailure`, `SavedDataStorage#tryWrite`, `IOWorker#close`); `StorageFailures`
-   records them per dimension, and the removal compares against a mark taken before saving.
+3. **Save and drain.** Wait for the level's saved-data write chain and its chunk, entity and POI workers, including
+   writes scheduled by autosaves. A failed write stays outstanding until that saved-data entry or chunk position is
+   written successfully. The guard retries failed data once and aborts while a failure remains or if the drain times
+   out. A vanilla save exception also aborts removal.
 4. **Callbacks, then re-check.** `DimensionRemovedCallback` (and Fabric `UNLOAD`) fire. If a callback moved a player
    into the dimension, that player is evacuated again with `PlayerRemover.DEFAULT`; if that fails, the dimension stays
-   loaded.
+   loaded. Drain again so writes scheduled by the callback are covered before closing.
 5. **Close.** The level is dropped and closed (closing saves once more). If closing throws, or a write or close failure
-   is recorded, the dimension is **quarantined**: its registry entries and files are kept, and the id cannot be reused
-   until the server restarts.
+   is recorded, the dimension is **quarantined**. Clients drop its level key, and its type, stem and files remain.
+   The id cannot be reused until the server restarts.
 6. **Unregister.** The level stem is unregistered, the dimension type is retired (see the feature map), clients are
    told, and the files are deleted if requested.
 
@@ -109,7 +111,10 @@ of the client thread that handles them. Tag packets (`/reload`, join) carry raw 
 
 - **Server: raw ids never shift.** Removing a middle entry would shift every later raw id while packets are in flight.
   Instead, a removed dimension's type is retired and keeps its raw id until the server stops (see the feature map).
-  Nothing waits on network threads; the server thread is never parked for the network.
+  Packet encoders read an immutable holder-to-id snapshot so they can encode the same holder during a type rebind.
+- **Join payload budget.** Before registering a type, the server measures the encoded join payload with the proposed
+  definition and refuses sizes above 512 KiB. The count includes retired types. Reusing an id keeps the registry slot,
+  and the replacement definition must fit.
 - **Server.** The create payload is sent before any callback can register something else, so clients see
   registrations in server order.
 - **Client.** A decode hook applies a create or sync payload's registry change on the client thread while the network
@@ -124,8 +129,8 @@ of the client thread that handles them. Tag packets (`/reload`, join) carry raw 
 
 `dynamicdimensions.mixins.json` (`required: true`, `defaultRequire: 1`):
 
-- `MinecraftServerMixin`: `<init>` RETURN, `prepareLevels` RETURN, `tickChildren` HEAD / RETURN, `stopServer` HEAD,
-  `reportChunkSaveFailure` HEAD (records the failure).
+- `MinecraftServerMixin` initializes the dynamic registry, loads startup levels, applies queued operations at tick
+  boundaries and drains queued operations at shutdown.
 - `MinecraftServerAccessor`: `storageSource`, `executor`, `levels`.
 - `MappedRegistryAccessor`: `frozenTags`, `unregisteredIntrusiveHolders`, `byId`, `toId`, `byLocation`, `byKey`,
   `byValue`, `registrationInfos`, `frozen`, `registryLifecycle`, `componentLookup`.
@@ -133,17 +138,19 @@ of the client thread that handles them. Tag packets (`/reload`, join) carry raw 
   RETURN (ends the joining window).
 - `PrepareSpawnTaskMixin`: `tick`, `keepAlive` and `spawnPlayer` HEAD (restart the spawn search if the chosen level
   was removed).
-- `IOWorkerMixin`: `runStore` (before `completeExceptionally`) and `close` (before the error log) record write and
-  close failures.
-- `SavedDataStorageMixin`: `tryWrite` (before the error log) records saved-data write failures.
+- `MappedRegistryMixin` provides the dimension-type holder-to-id snapshot used by packet encoders.
+- `IOWorkerMixin` tracks each region write's result and records close failures. A throwing serialization supplier
+  completes the write future exceptionally. `ChunkMapMixin` records failures before a chunk reaches the IO queue.
+- `SavedDataStorageMixin` exposes the write chain, tracks failed writes by data type and restores dirty flags when
+  vanilla cannot serialize a save batch.
+- `ServerLevelAccessor`, `PersistentEntitySectionManagerAccessor`, `EntityStorageAccessor`, `ChunkMapAccessor` and
+  `SectionStorageAccessor` give the drain access to the workers for that level.
 
-The access widener opens `Holder.Reference#bindValue/bindTags`, `HolderSet.Named#bind`, and the `PrepareSpawnTask`
-state classes, their constructor and `spawnLevel` fields. (`Connection#channel`, used by the removed network barrier,
-is no longer opened.)
+The access widener opens `Holder.Reference#bindValue/bindTags`, `HolderSet.Named#bind`, the `PrepareSpawnTask` state
+classes and selected members, and the `IOWorker` pending store and throwing supplier types.
 
-The test mod adds test-only mixins for fault injection: `RegionFileStorageTestMixin` (failing region writes and
-closes), `ChunkMapTestMixin` (a chunk system that never becomes idle), `PrepareSpawnTaskTestMixin` and
-`ServerConfigurationPacketListenerTestMixin` (hooks at the two spawn-restart points).
+The test mod injects failures into region writes and closes, controls pending saved-data writes, simulates a chunk
+system that never becomes idle and hooks the two spawn-restart points.
 
 All runs (GameTest, client GameTest, server) use `-Dmixin.debug.verify=true -Dmixin.debug.countInjections=true`.
 No injection fails or applies zero times. The logs contain no `InjectionError` or count mismatch.
@@ -151,7 +158,7 @@ No injection fails or applies zero times. The logs contain no `InjectionError` o
 Removed because their targets are gone or no longer needed in 26.2:
 
 - `PrimaryLevelDataMixin`, `PrimaryLevelDataAccessor`
-- `ChunkMapAccessor`, `DistanceManagerAccessor`, `ServerChunkCacheAccessor` (the view distance now comes from the
+- `DistanceManagerAccessor`, `ServerChunkCacheAccessor` (the view distance now comes from the
   `PlayerList` in the `ServerChunkCache` constructor)
 - `HolderSetNamedAccessor` (replaced by the access widener)
 - `ReloadableServerResourcesAccessor`
@@ -291,11 +298,24 @@ purely upstream behaviour and cannot lose data are kept and listed under "Known 
 | 10 | `set/clearDimensionProperties` are not guarded off-thread | Upstream (no thread checks at all) | Fixed (one line each) | `requireServerThread` | `offThreadCallsAreRejected` (now 9 calls) |
 | 11 | The second create payload goes to every player | Port (the re-announce is new) | Fixed | Only players that did not receive the first payload get the second | client `nestedCreation`, `createdOnJoin`, `changesDuringConfiguration` (registries match after each) |
 
+### Third review pass
+
+| Finding | Fix | Coverage |
+|---|---|---|
+| Storage aliases and linked data | Compare normalized and real dimension directory paths. Validate each entry before load and delete. | `aliasedStorageIdsConflict`, `linkedDataFoldersAreRefused`, `deletionStaysInsideCheckedStorage` |
+| Pending and failed writes | Drain saved data and all three region workers before closing. Keep failures tied to the data type or chunk position until its write succeeds. | `queuedSavedDataWriteIsAwaited`, `savedDataQueuedByRemovalCallbackIsAwaited`, `failedSavedDataWriteAbortsRemoval`, `failedChunkWriteBlocksRemovalUntilRewritten`, `failedChunkSerializationBlocksRemovalUntilRewritten` |
+| Packet encoding during rebind | Resolve raw ids from the stable holder identity. | `rebindDoesNotRaceHolderEncoding`, client `recreatedWithAnotherType` |
+| Registry growth | Cap the encoded join payload at 512 KiB, including retired type definitions. | `syncBudgetLimitsNewTypeIds` |
+| Quarantined levels on clients | Send a level removal update and retain the type, stem and files. | `closeFailureQuarantinesDimension`, client `quarantineRemovesClientLevel` |
+
 ## Tests
 
-### Server GameTests (`src/gametest/.../DynamicDimensionsGametest.java`): 23/23 pass
+### Server GameTests (`src/gametest/.../DynamicDimensionsGametest.java`)
 
-The runner reports "All 24 required tests passed": the 24th is vanilla's built-in `minecraft:always_pass` instance.
+All 32 library GameTests passed in the final offline build, including the third-pass tests listed above. The runner
+reported 33 required tests passed, including vanilla's `minecraft:always_pass` instance.
+
+The Java 25 `javap -protected -s` output matches commit `76449cb` for all seven API classes and `RegistryUtil`.
 
 | Test | Proves |
 |---|---|
@@ -330,8 +350,8 @@ The runner reports "All 24 required tests passed": the 24th is vanilla's built-i
    - Creates `client_sp` while connected; the client learns it through the create payload.
    - Builds a wall and teleports the player in. The client is in the dimension, uses the synced type, and renders it
      (screenshot).
-   - Deletes the dimension with the player inside. The player is back in the overworld, still connected, and both
-     sides have forgotten the type and level (screenshot).
+   - Deletes the dimension with the player inside. The player is back in the overworld and still connected. Both
+     sides have dropped the level key and kept the retired type (screenshot).
    - The client and server registries match id-for-id after each step.
 2. **Singleplayer restart (consumer flow).**
    - A `DynamicDimensionLoadCallback` creates `client_restart` at startup. The client knows it at join.
@@ -349,6 +369,10 @@ The runner reports "All 24 required tests passed": the 24th is vanilla's built-i
    - `reloadThenMiddleRemoval`: creates `tag_a`, `tag_b`, `tag_c` (a test datapack tags `tag_c` in
      `dynamicdimensions:reload_test`), reloads the server's resources and deletes `tag_b` on the server thread right after the reload
      completes and broadcasts the tags packet, so the removal follows the tags packet back-to-back. Server and client tag both contain exactly `tag_c`, and the registries match.
+   - `quarantineRemovesClientLevel` injects a close failure. The server keeps the type and stem, and the connected
+     client drops the level key while its registry stays aligned with the server.
+   - `recreatedWithAnotherType` deletes a dimension and creates it again in the same server task with a brighter
+     type. The client enters using the new type and both sides keep the original raw id.
 4. **Dedicated server, configuration phase.**
    - `changesDuringConfiguration`: while the joining player is in configuration, a hook creates `late` and deletes
      `mid`. After the join the client knows `late`, has forgotten `mid`, and the registries match; the player enters
@@ -401,11 +425,13 @@ echo eula=true > run/eula.txt
 - Not tested in a real launcher instance (Prism) or with other mods installed. All in-game testing is in the Loom
   dev runtime with full Fabric API.
 - CI client GameTests are not wired up; the workflows run the server GameTests only.
-- **Retired dimension types accumulate.** Each removed dimension leaves its type registered (a few hundred bytes, and
-  one entry in the join sync) until the server stops. Re-creating the same id reuses the entry. This is the price of
-  never shifting raw ids while clients are connected.
+- **Retired dimension types accumulate.** Each removed dimension leaves its type registered until the server stops.
+  Re-creating the same id reuses the entry. Creation is refused when the projected join payload would exceed 512 KiB.
 - **Quarantine.** A quarantined id keeps its registry entries and files until restart, and cannot be created, loaded or
   deleted in the meantime.
+- **Failed writes without a retry snapshot.** Each region worker retains up to 64 snapshots of failed writes. If a
+  snapshot could not be retained or serialization produced no snapshot, removal waits for a successful write of
+  the same position. The affected level and files stay in place while the failure is outstanding.
 - **Windows-only storage checks.** Junctions and reparse points are refused, but the tests run on Linux and only
   exercise symbolic links.
 - **Test-only chat toast.** The client screenshots from the dedicated server show vanilla's "Chat messages can't be
@@ -413,8 +439,7 @@ echo eula=true > run/eula.txt
 
 ## Known upstream limitations
 
-These behaviours exist in upstream 1.21.1 (or in vanilla) and cannot lose world data. They are kept, as the port aims
-to be faithful.
+These behaviours come from upstream 1.21.1 or vanilla and remain relevant to consumers of the port.
 
 - **Vanilla IO waits.** The chunk flush is bounded, but `ServerLevel#save` and `#close` wait on vanilla's IO workers
   without a timeout, as vanilla's own shutdown does (and upstream did). A hung disk can still stall the server thread;
@@ -423,9 +448,8 @@ to be faithful.
   failed to initialise is closed, but if the `ServerLevel` constructor itself throws, the partly built chunk cache (and
   its IO worker threads) cannot be reached to close it. Upstream had no cleanup at all; vanilla offers no safe way to
   close a half-constructed level.
-- **Unflushed changes are lost when vanilla writes fail.** When a region write fails, the removal is aborted and
-  everything already on disk is kept, but changes made after the last successful save of that chunk exist only in
-  memory until a later save succeeds. This is how vanilla handles a failed write.
+- **A failed write can leave changes only in memory.** Removal stops if a write remains unresolved. Changes after a
+  chunk's last successful write may still be in memory. A successful rewrite is needed to persist those changes.
 - **Callbacks may fire for a removal that does not complete.** `DimensionRemovedCallback` and Fabric `UNLOAD` fire
   before the level is closed. If the post-callback evacuation or the close then fails, the dimension stays loaded or
   is quarantined although listeners were told it was removed. Upstream also fired the callback before steps that

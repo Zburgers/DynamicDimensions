@@ -73,11 +73,15 @@ public final class DimensionTypeMirror {
         if (owner != null) {
             throw new IllegalStateException("This DimensionType instance is already registered as " + owner.key().identifier());
         }
-        int rawId = accessor.getToId().removeInt(old);
+        // The holder keeps its raw id. Network threads encode holders from the registry's holder id snapshot (see
+        // SnapshotHolderIdMap), not from these maps; still, the new value is added before the old one is removed, so a
+        // value lookup never sees the entry missing.
+        int rawId = accessor.getToId().getInt(old);
         accessor.getToId().put(type, rawId);
-        accessor.getByValue().remove(old);
         accessor.getByValue().put(type, holder);
         holder.bindValue(type);
+        accessor.getToId().removeInt(old);
+        accessor.getByValue().remove(old);
     }
 
     /**

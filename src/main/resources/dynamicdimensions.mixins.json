@@ -4,13 +4,20 @@
   "package": "dev.galacticraft.dynamicdimensions.impl.mixin",
   "compatibilityLevel": "JAVA_25",
   "mixins": [
+    "ChunkMapAccessor",
+    "ChunkMapMixin",
+    "EntityStorageAccessor",
     "IOWorkerMixin",
     "MappedRegistryAccessor",
+    "MappedRegistryMixin",
     "MinecraftServerAccessor",
     "MinecraftServerMixin",
+    "PersistentEntitySectionManagerAccessor",
     "PlayerListMixin",
     "PrepareSpawnTaskMixin",
-    "SavedDataStorageMixin"
+    "SavedDataStorageMixin",
+    "SectionStorageAccessor",
+    "ServerLevelAccessor"
   ],
   "injectors": {
     "defaultRequire": 1

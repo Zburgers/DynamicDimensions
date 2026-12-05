@@ -25,6 +25,7 @@ import dev.galacticraft.dynamicdimensions.api.DynamicDimensionRegistry;
 import dev.galacticraft.dynamicdimensions.api.PlayerRemover;
 import dev.galacticraft.dynamicdimensions.api.event.DynamicDimensionLoadCallback;
 import dev.galacticraft.dynamicdimensions.impl.Constants;
+import dev.galacticraft.dynamicdimensions.impl.DynamicDimensionRegistryImpl;
 import dev.galacticraft.dynamicdimensions.impl.client.network.S2CPacketReceivers;
 import dev.galacticraft.dynamicdimensions.impl.command.DynamicDimensionsCommands;
 import dev.galacticraft.dynamicdimensions.impl.gametest.TestHooks;
@@ -93,6 +94,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *         configuration phase, or after the spawn search finished, and is spawned in the overworld (near the
  *         overworld origin when the world spawn was in the removed dimension);</li>
  *         <li>a dimension created by a {@code ServerPlayConnectionEvents.JOIN} listener reaches the joining client;</li>
+ *         <li>a quarantined dimension (its storage failed to close) leaves the client's level list, and a removed id
+ *         re-created with another dimension type is rebound in place on both sides;</li>
  *         <li>last: a client whose client thread does not apply a dimension change in time is disconnected with a
  *         message saying so.</li>
  *     </ul></li>
@@ -208,6 +211,8 @@ public final class DynamicDimensionsClientGametest implements FabricClientGameTe
                 middleRemovalThenTeleport(context, server, connection);
                 nestedCreation(context, server, connection);
                 reloadThenMiddleRemoval(context, server, connection);
+                quarantineRemovesClientLevel(context, server, connection);
+                recreatedWithAnotherType(context, server, connection);
             }
 
             changesDuringConfiguration(context, server);
@@ -251,6 +256,71 @@ public final class DynamicDimensionsClientGametest implements FabricClientGameTe
 
         deleteAndCheckEvacuated(context, server, connection, c, "dedicated c");
         deleteAndCheckEvacuated(context, server, connection, a, "dedicated a");
+    }
+
+    /**
+     * A dimension whose storage fails to close is quarantined on the server (type, level stem and files kept). The
+     * client must forget its level key and keep the type so raw ids stay aligned.
+     */
+    private static void quarantineRemovesClientLevel(ClientGameTestContext context, TestDedicatedServerContext server, TestServerConnection connection) {
+        Identifier id = id("client_ds_quarantine");
+        createOnServer(server, id);
+        waitClientKnows(context, id);
+        server.runOnServer(s -> {
+            s.getLevel(key(id)).setBlock(MARKER, Blocks.GLOWSTONE.defaultBlockState(), 3);
+            s.getLevel(key(id)).save(null, true, false);
+        });
+        TestHooks.failingCloses.add(key(id));
+        try {
+            server.runOnServer(s -> {
+                DynamicDimensionRegistry.from(s).deleteDynamicDimension(id, PlayerRemover.DEFAULT);
+            });
+            server.waitFor(s -> s.getLevel(key(id)) == null);
+        } finally {
+            TestHooks.failingCloses.remove(key(id));
+        }
+        check(server.computeOnServer(s -> ((DynamicDimensionRegistryImpl) DynamicDimensionRegistry.from(s)).isQuarantined(key(id))), id + " should be quarantined");
+        check(server.computeOnServer(s -> s.registryAccess().lookupOrThrow(Registries.LEVEL_STEM).containsKey(id)), "the level stem of " + id + " is kept");
+        context.waitFor(client -> !client.getConnection().levels().contains(key(id)));
+        check(clientKnows(context, id), "the client keeps the quarantined dimension's type");
+        check(context.computeOnClient(client -> client.getConnection().getConnection().isConnected()), "client should still be connected");
+        assertRegistriesMatch(context, server, "dedicated after quarantine");
+        waitInOverworld(context, connection);
+    }
+
+    /**
+     * A removed dimension's id is reused right away with a different dimension type: the retired entry is rebound in
+     * place (same raw id) on both sides, and a player entering it gets the new type.
+     */
+    private static void recreatedWithAnotherType(ClientGameTestContext context, TestDedicatedServerContext server, TestServerConnection connection) {
+        Identifier id = id("client_ds_rebind");
+        createOnServer(server, id);
+        waitClientKnows(context, id);
+        int rawBefore = server.computeOnServer(s -> rawId(s, id));
+        float ambient = 0.75f;
+        server.runOnServer(s -> {
+            DynamicDimensionRegistry registry = DynamicDimensionRegistry.from(s);
+            check(registry.deleteDynamicDimension(id, PlayerRemover.DEFAULT), "delete " + id);
+            check(s.getLevel(key(id)) == null, "the old level must be removed");
+            DimensionType o = DynamicDimensionsCommands.copyOverworldType(s.registryAccess());
+            DimensionType bright = new DimensionType(o.hasFixedTime(), o.hasSkyLight(), o.hasCeiling(), o.hasEnderDragonFight(), o.coordinateScale(),
+                    o.minY(), o.height(), o.logicalHeight(), o.infiniburn(), ambient, o.monsterSettings(), o.skybox(),
+                    o.cardinalLightType(), o.attributes(), o.timelines(), o.defaultClock());
+            check(registry.createDynamicDimension(id, flatGenerator(s), bright) != null, "re-create " + id + " in the same server task");
+        });
+        server.waitFor(s -> s.getLevel(key(id)) != null);
+        check(server.computeOnServer(s -> rawId(s, id)) == rawBefore, "the reused id keeps its raw id");
+        waitClientKnows(context, id);
+        buildAndEnter(context, server, connection, id);
+        context.runOnClient(client -> check(client.level.dimensionTypeRegistration().value().ambientLight() == ambient,
+                "client should use the re-created type (ambient light " + ambient + "), got " + client.level.dimensionTypeRegistration().value().ambientLight()));
+        context.runOnClient(client -> {
+            Registry<DimensionType> types = client.getConnection().registryAccess().lookupOrThrow(Registries.DIMENSION_TYPE);
+            check(types.getValue(id).ambientLight() == ambient, "client registry should hold the re-created type");
+            check(types.getId(types.getValue(id)) == rawBefore, "client raw id of " + id + " should be unchanged");
+        });
+        assertRegistriesMatch(context, server, "dedicated after rebind");
+        deleteAndCheckEvacuated(context, server, connection, id, "dedicated rebind cleanup");
     }
 
     /** A dimension created from a listener of the added event reaches the client after its parent, in server order. */

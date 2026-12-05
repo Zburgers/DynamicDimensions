@@ -24,10 +24,7 @@ package dev.galacticraft.dynamicdimensions.impl.mixin;
 import dev.galacticraft.dynamicdimensions.api.DynamicDimensionRegistry;
 import dev.galacticraft.dynamicdimensions.impl.DynamicDimensionRegistryImpl;
 import dev.galacticraft.dynamicdimensions.impl.accessor.DynamicDimensionProvider;
-import dev.galacticraft.dynamicdimensions.impl.storage.StorageFailures;
 import net.minecraft.server.MinecraftServer;
-import net.minecraft.world.level.ChunkPos;
-import net.minecraft.world.level.chunk.storage.RegionStorageInfo;
 import org.jetbrains.annotations.NotNull;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
@@ -72,14 +69,6 @@ public abstract class MinecraftServerMixin implements DynamicDimensionProvider {
     @Inject(method = "stopServer", at = @At("HEAD"))
     private void applyPendingOperations(CallbackInfo ci) {
         this.dynamicDimensions.onServerStopping();
-    }
-
-    /**
-     * Chunk and entity save failures are only logged by vanilla; a dimension whose save failed must not be removed.
-     */
-    @Inject(method = "reportChunkSaveFailure", at = @At("HEAD"))
-    private void recordChunkSaveFailure(Throwable throwable, RegionStorageInfo storageInfo, ChunkPos pos, CallbackInfo ci) {
-        StorageFailures.record(storageInfo.dimension());
     }
 
     @Override
