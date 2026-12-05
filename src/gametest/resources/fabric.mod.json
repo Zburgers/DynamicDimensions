@@ -9,6 +9,7 @@
     "fabric-gametest": ["dev.galacticraft.dynamicdimensions.impl.gametest.DynamicDimensionsGametest"],
     "fabric-client-gametest": ["dev.galacticraft.dynamicdimensions.impl.gametest.client.DynamicDimensionsClientGametest"]
   },
+  "mixins": ["dynamicdimensions-test.mixins.json"],
   "depends": {
     "fabricloader": ">=0.19.3",
     "minecraft": "~26.2",

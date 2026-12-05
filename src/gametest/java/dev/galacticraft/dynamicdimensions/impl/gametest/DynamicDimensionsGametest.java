@@ -30,8 +30,27 @@ import dev.galacticraft.dynamicdimensions.impl.command.DynamicDimensionsCommands
 import dev.galacticraft.dynamicdimensions.impl.mixin.MinecraftServerAccessor;
 import net.fabricmc.fabric.api.entity.FakePlayer;
 import net.fabricmc.fabric.api.gametest.v1.GameTest;
+import com.mojang.serialization.Lifecycle;
+import dev.galacticraft.dynamicdimensions.api.DynamicDimensionProperties;
+import dev.galacticraft.dynamicdimensions.api.event.DynamicDimensionLoadCallback;
+import dev.galacticraft.dynamicdimensions.impl.DynamicDimensionRegistryImpl;
+import dev.galacticraft.dynamicdimensions.impl.config.DynamicDimensionsConfig;
+import dev.galacticraft.dynamicdimensions.impl.fabric.config.DynamicDimensionsConfigImpl;
+import dev.galacticraft.dynamicdimensions.impl.network.DimensionTypeMirror;
+import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
+import net.minecraft.core.HolderLookup;
+import net.minecraft.core.MappedRegistry;
+import net.minecraft.core.RegistrationInfo;
 import net.minecraft.core.Registry;
+import net.minecraft.server.permissions.LevelBasedPermissionSet;
+import net.minecraft.server.permissions.PermissionLevel;
+import net.minecraft.tags.TagKey;
+import net.minecraft.world.level.chunk.ChunkGeneratorStructureState;
+import net.minecraft.world.level.levelgen.RandomState;
+import net.minecraft.world.level.levelgen.structure.StructureSet;
+import org.joml.Vector3f;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.NbtOps;
 import net.minecraft.nbt.Tag;
@@ -57,8 +76,13 @@ import org.jetbrains.annotations.NotNull;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import java.util.function.Supplier;
 
 /**
  * Server GameTests for DynamicDimensions. Each test uses its own dimension id because tests in a batch run in parallel
@@ -383,10 +407,18 @@ public class DynamicDimensionsGametest {
             // a, b and c were registered back to back, so c sits two slots after a until b is removed.
             int idA = types.getId(types.getValue(ids.get(0)));
             context.assertValueEqual(types.getId(types.getValue(ids.get(2))) - idA, 2, "raw id distance a -> c before removal");
+            // A tag bound to the middle holder (as a datapack tag would be) must not survive the removal: code that
+            // still holds the holder would otherwise keep seeing it as a member.
+            Holder.Reference<DimensionType> holderB = types.get(ids.get(1)).orElseThrow();
+            TagKey<DimensionType> tag = TagKey.create(Registries.DIMENSION_TYPE, id("test_tag"));
+            holderB.bindTags(List.of(tag));
+            context.assertTrue(holderB.is(tag), "holder of b should carry the test tag before removal");
             context.assertTrue(registry.deleteDynamicDimension(ids.get(1), TO_OVERWORLD), "delete middle");
 
             context.runAfterDelay(1, () -> {
                 assertGone(context, server, ids.get(1));
+                context.assertFalse(holderB.is(tag), "removed holder of b should no longer be in the test tag");
+                context.assertValueEqual(holderB.tags().count(), 0L, "tags of the removed holder of b");
                 assertLoaded(context, server, ids.get(0));
                 assertLoaded(context, server, ids.get(2));
                 context.assertValueEqual(types.getId(types.getValue(ids.get(2))) - types.getId(types.getValue(ids.get(0))), 1, "raw id distance a -> c after removing b");
@@ -491,6 +523,438 @@ public class DynamicDimensionsGametest {
                 });
             });
         });
+    }
+
+    /**
+     * Dimension folders must never overlap: a dimension cannot be created inside or above another dimension's folder,
+     * through reserved or non-normal path segments, through a symlink, or over a folder that already holds level data
+     * below it. Refused requests delete nothing.
+     */
+    @GameTest(maxTicks = MAX_TICKS)
+    public void storageConflictsAreRefused(@NotNull GameTestHelper context) {
+        final MinecraftServer server = context.getLevel().getServer();
+        final DynamicDimensionRegistry registry = DynamicDimensionRegistry.from(server);
+        final Identifier child = id("nest_13/a");
+        deleteDir(context, dimensionDir(server, id("nest_13")));
+        createAndCheck(context, server, child);
+        context.assertFalse(registry.canCreateDimension(id("nest_13")), "a dimension must not be created above another dimension's folder");
+        context.assertFalse(registry.canCreateDimension(id("nest_13/a/b")), "a dimension must not be created inside another dimension's folder");
+        for (String bad : List.of("bad_13/region", "bad_13/x/entities", "bad_13//x", "bad_13/../x", "bad_13/./x", "bad_13/")) {
+            context.assertFalse(registry.canCreateDimension(id(bad)), bad + " must be refused");
+            context.assertTrue(TestHooks.create(server, id(bad)) == null, "creating " + bad + " must fail");
+            context.assertFalse(registry.anyDimensionExists(id(bad)), "refused " + bad + " must not register anything");
+        }
+
+        Path target = null;
+        Path link = dimensionDir(server, id("link_13")).toPath();
+        Path parentData = dimensionDir(server, id("par_13")).toPath();
+        Path nested = dimensionDir(server, id("nested_13")).toPath();
+        try {
+            // a symlinked dimension folder pointing outside the world
+            target = Files.createTempDirectory("dynamicdimensions-link-target");
+            Path outside = Files.writeString(target.resolve("keep.txt"), "must survive");
+            Files.deleteIfExists(link);
+            Files.createDirectories(link.getParent());
+            Files.createSymbolicLink(link, target);
+            context.assertTrue(TestHooks.create(server, id("link_13")) == null, "creating through a symlinked folder must fail");
+            context.assertTrue(Files.isRegularFile(outside), "the file behind the symlink must survive");
+
+            // a folder whose parent holds level data
+            Files.createDirectories(parentData.resolve("region"));
+            context.assertFalse(registry.canCreateDimension(id("par_13/child")), "a dimension must not be created inside another level's data");
+
+            // level data nested below the folder (e.g. an old dimension with a longer id)
+            Path region = Files.createDirectories(nested.resolve("inner/region")).resolve("r.0.0.mca");
+            Files.writeString(region, "region data");
+            context.assertTrue(TestHooks.create(server, id("nested_13")) == null, "creating over nested level data must fail");
+            context.assertTrue(registry.loadDynamicDimension(id("nested_13"), flatGenerator(server), createDimensionType(server)) == null, "loading over nested level data must fail");
+            context.assertTrue(Files.isRegularFile(region), "nested level data must survive a refused create");
+        } catch (IOException e) {
+            throw context.assertionException("test setup failed: " + e);
+        } finally {
+            try {
+                Files.deleteIfExists(link);
+                if (target != null) FileUtils.deleteDirectory(target.toFile());
+            } catch (IOException ignored) {
+            }
+            deleteDir(context, parentData.toFile());
+            deleteDir(context, nested.toFile());
+        }
+
+        context.runAfterDelay(1, () -> {
+            assertLoaded(context, server, child);
+            context.assertTrue(registry.deleteDynamicDimension(child, TO_OVERWORLD), "cleanup " + child);
+            context.runAfterDelay(1, () -> {
+                assertGone(context, server, child);
+                deleteDir(context, dimensionDir(server, id("nest_13")));
+                context.succeed();
+            });
+        });
+    }
+
+    /**
+     * Both command roots ({@code /dynamicdimension} and the {@code /dyndim} redirect) require the configured
+     * permission level: a redirect does not check the requirement of its target.
+     */
+    @GameTest(maxTicks = MAX_TICKS)
+    public void lowPermissionSourceIsDenied(@NotNull GameTestHelper context) {
+        final MinecraftServer server = context.getLevel().getServer();
+        final DynamicDimensionRegistry registry = DynamicDimensionRegistry.from(server);
+        final Identifier id = id("perm_14");
+        final var dispatcher = server.getCommands().getDispatcher();
+        // one level below the configured level (2 by default), like a moderator
+        final CommandSourceStack low = server.createCommandSourceStack().withPermission(LevelBasedPermissionSet.forLevel(PermissionLevel.byId(Constants.CONFIG.commandPermissionLevel() - 1)));
+        final CommandSourceStack owner = server.createCommandSourceStack().withPermission(LevelBasedPermissionSet.forLevel(PermissionLevel.OWNERS));
+        context.assertTrue(Constants.CONFIG.commandPermissionLevel() > 0, "the test needs a permission level above 0");
+
+        for (String root : List.of("dynamicdimension", "dyndim")) {
+            var node = dispatcher.getRoot().getChild(root);
+            context.assertTrue(node != null, "/" + root + " should be registered");
+            context.assertFalse(node.canUse(low), "/" + root + " must not be usable without permission");
+            context.assertTrue(node.canUse(owner), "/" + root + " should be usable by an operator");
+            for (String sub : List.of("create", "load", "unload", "delete")) {
+                String command = root + " " + sub + " " + id;
+                try {
+                    dispatcher.execute(command, low);
+                    throw context.assertionException("/" + command + " should be refused for a low-permission source");
+                } catch (CommandSyntaxException expected) {
+                    // unknown or incomplete command for this source
+                }
+            }
+        }
+        context.assertFalse(registry.anyDimensionExists(id), "refused commands must not create anything");
+        context.succeed();
+    }
+
+    /**
+     * The command permission level is validated: the config file loader replaces an out-of-range value with the
+     * strictest level instead of clamping a negative value to "everyone", and the setter refuses invalid values.
+     */
+    @GameTest
+    public void configRejectsInvalidPermissionLevels(@NotNull GameTestHelper context) {
+        for (int level = DynamicDimensionsConfigImpl.MIN_PERMISSION_LEVEL; level <= DynamicDimensionsConfigImpl.MAX_PERMISSION_LEVEL; level++) {
+            context.assertTrue(DynamicDimensionsConfigImpl.isValidPermissionLevel(level), "level " + level + " should be valid");
+            context.assertValueEqual(DynamicDimensionsConfigImpl.sanitizePermissionLevel(level, "test"), level, "valid level " + level + " should be kept");
+        }
+        for (int level : new int[]{-1, 5, Integer.MIN_VALUE, Integer.MAX_VALUE}) {
+            context.assertFalse(DynamicDimensionsConfigImpl.isValidPermissionLevel(level), "level " + level + " should be invalid");
+            context.assertValueEqual(DynamicDimensionsConfigImpl.sanitizePermissionLevel(level, "test"), 4, "invalid level " + level + " should become 4 (owners only)");
+        }
+        DynamicDimensionsConfig config = Constants.CONFIG;
+        int before = config.commandPermissionLevel();
+        for (int level : new int[]{-1, 5}) {
+            try {
+                config.commandPermissionLevel(level);
+                throw context.assertionException("setting the permission level to " + level + " should be refused");
+            } catch (IllegalArgumentException expected) {
+                context.assertValueEqual(config.commandPermissionLevel(), before, "a refused value must not change the permission level");
+            }
+        }
+        context.succeed();
+    }
+
+    /** A generator whose chunk-map state cannot be built: level construction fails half-way. */
+    private static final class FailingFlatLevelSource extends FlatLevelSource {
+        FailingFlatLevelSource(FlatLevelSource template) {
+            super(template.settings());
+        }
+
+        @Override
+        public @NotNull ChunkGeneratorStructureState createState(@NotNull HolderLookup<StructureSet> structureSets, @NotNull RandomState randomState, long legacyLevelSeed) {
+            throw new IllegalStateException("deliberate level construction failure");
+        }
+    }
+
+    private static void assertNothingRegistered(GameTestHelper context, MinecraftServer server, Identifier id) {
+        DynamicDimensionRegistry registry = DynamicDimensionRegistry.from(server);
+        context.assertFalse(registry.anyDimensionExists(id), id + " must not stay registered");
+        context.assertFalse(registry.dynamicDimensionExists(key(id)), id + " must not stay a dynamic dimension");
+        context.assertTrue(registry.canCreateDimension(id), id + " must be creatable after the failure");
+        assertRegistryConsistent(context, server.registryAccess().lookupOrThrow(Registries.DIMENSION_TYPE));
+        assertRegistryConsistent(context, server.registryAccess().lookupOrThrow(Registries.LEVEL_STEM));
+    }
+
+    /**
+     * The startup loader validates like the runtime API but throws (its contract returns a non-null level) before any
+     * registry or storage work; a level whose construction fails is rolled back and the failure is rethrown.
+     */
+    @GameTest(maxTicks = MAX_TICKS)
+    public void startupLoaderValidatesAndRollsBack(@NotNull GameTestHelper context) {
+        final MinecraftServer server = context.getLevel().getServer();
+        final DynamicDimensionRegistryImpl registry = (DynamicDimensionRegistryImpl) DynamicDimensionRegistry.from(server);
+        final DynamicDimensionLoadCallback.DynamicDimensionLoader loader = registry.startupLoader();
+        final Identifier failing = id("fail_15");
+        final FlatLevelSource flat = (FlatLevelSource) flatGenerator(server);
+
+        for (Identifier bad : List.of(Level.OVERWORLD.identifier(), id("bad_15/region"))) {
+            try {
+                loader.loadDynamicDimension(bad, flatGenerator(server), createDimensionType(server));
+                throw context.assertionException("the startup loader must reject " + bad);
+            } catch (DynamicDimensionRegistryImpl.DimensionRejectedException expected) {
+                // rejected before any work
+            }
+        }
+        context.assertFalse(registry.anyDimensionExists(id("bad_15/region")), "a rejected startup load must not register anything");
+
+        try {
+            loader.loadDynamicDimension(failing, new FailingFlatLevelSource(flat), createDimensionType(server));
+            throw context.assertionException("the startup loader must rethrow a construction failure");
+        } catch (DynamicDimensionRegistryImpl.DimensionRejectedException e) {
+            throw context.assertionException("a construction failure is not a rejection: " + e.getMessage());
+        } catch (IllegalStateException expected) {
+            context.assertTrue(expected.getMessage().contains("deliberate"), "unexpected failure: " + expected);
+        }
+        assertNothingRegistered(context, server, failing);
+
+        context.assertTrue(registry.createDynamicDimension(failing, new FailingFlatLevelSource(flat), createDimensionType(server)) == null,
+                "the runtime API reports a construction failure as null");
+        assertNothingRegistered(context, server, failing);
+        context.runAfterDelay(1, () -> {
+            assertNothingRegistered(context, server, failing);
+            context.succeed();
+        });
+    }
+
+    private static final class TestProperties extends DynamicDimensionProperties {
+        private final int priority;
+
+        TestProperties(int priority) {
+            this.priority = priority;
+        }
+
+        @Override
+        public int priority() {
+            return this.priority;
+        }
+
+        @Override
+        public Vector3f baseGravity() {
+            return new Vector3f(0, -1, 0);
+        }
+
+        @Override
+        public double basePressure() {
+            return 1;
+        }
+
+        @Override
+        public float universalDrag() {
+            return 0;
+        }
+
+        @Override
+        public Vector3f magneticNorth() {
+            return new Vector3f(0, 0, -1);
+        }
+    }
+
+    /**
+     * Properties passed with a request that is then rejected (or fails) never replace or clear the properties of the
+     * dimension that already owns the id; deleting the dimension clears them.
+     */
+    @GameTest(maxTicks = MAX_TICKS)
+    public void propertiesSurviveRejectedRequests(@NotNull GameTestHelper context) {
+        final MinecraftServer server = context.getLevel().getServer();
+        final DynamicDimensionRegistryImpl registry = (DynamicDimensionRegistryImpl) DynamicDimensionRegistry.from(server);
+        final Identifier id = id("props_16");
+        final Identifier fresh = id("props_16b");
+        final TestProperties p1 = new TestProperties(1);
+        final TestProperties p2 = new TestProperties(2);
+        deleteDir(context, dimensionDir(server, id));
+
+        context.assertTrue(registry.createDynamicDimension(id, flatGenerator(server), createDimensionType(server), p1) != null, "create " + id + " with properties");
+        context.assertTrue(registry.getDimensionProperties(key(id)) == p1, "properties should be set on creation");
+        context.assertTrue(registry.createDynamicDimension(id, flatGenerator(server), createDimensionType(server), p2) == null, "a second create must be refused");
+        context.assertTrue(registry.getDimensionProperties(key(id)) == p1, "a refused create must keep the existing properties");
+        context.assertTrue(registry.loadDynamicDimension(id, flatGenerator(server), createDimensionType(server), p2) == null, "a second load must be refused");
+        context.assertTrue(registry.getDimensionProperties(key(id)) == p1, "a refused load must keep the existing properties");
+
+        // the default 5-argument loader method (used by third-party loaders) restores the previous value on failure
+        DynamicDimensionLoadCallback.DynamicDimensionLoader throwing = (i, generator, type) -> {
+            throw new IllegalStateException("deliberate loader failure");
+        };
+        for (Identifier target : List.of(id, fresh)) {
+            try {
+                throwing.loadDynamicDimension(target, flatGenerator(server), createDimensionType(server), p2, server);
+                throw context.assertionException("the throwing loader should throw");
+            } catch (IllegalStateException expected) {
+                context.assertTrue(expected.getMessage().contains("deliberate"), "unexpected failure: " + expected);
+            }
+        }
+        context.assertTrue(registry.getDimensionProperties(key(id)) == p1, "a failing loader must keep the existing properties");
+        context.assertTrue(registry.getDimensionProperties(key(fresh)) == null, "a failing loader must not leave properties behind");
+
+        try {
+            registry.startupLoader().loadDynamicDimension(id, flatGenerator(server), createDimensionType(server), p2, server);
+            throw context.assertionException("the startup loader must reject an existing id");
+        } catch (DynamicDimensionRegistryImpl.DimensionRejectedException expected) {
+            context.assertTrue(registry.getDimensionProperties(key(id)) == p1, "a rejected startup load must keep the existing properties");
+        }
+
+        context.runAfterDelay(1, () -> {
+            assertLoaded(context, server, id);
+            context.assertTrue(registry.deleteDynamicDimension(id, TO_OVERWORLD), "delete " + id);
+            context.runAfterDelay(1, () -> {
+                assertGone(context, server, id);
+                context.assertTrue(registry.getDimensionProperties(key(id)) == null, "deleting a dimension should clear its properties");
+                context.succeed();
+            });
+        });
+    }
+
+    /**
+     * The API refuses calls from other threads (with a clear message) before touching any state.
+     */
+    @GameTest(maxTicks = MAX_TICKS)
+    public void offThreadCallsAreRejected(@NotNull GameTestHelper context) {
+        final MinecraftServer server = context.getLevel().getServer();
+        final DynamicDimensionRegistryImpl registry = (DynamicDimensionRegistryImpl) DynamicDimensionRegistry.from(server);
+        final Identifier id = id("thread_18");
+        final ChunkGenerator generator = flatGenerator(server);
+        final DimensionType type = createDimensionType(server);
+        final TestProperties properties = new TestProperties(0);
+        final DynamicDimensionLoadCallback.DynamicDimensionLoader loader = registry.startupLoader();
+        final Map<String, Supplier<Object>> calls = Map.of(
+                "create", () -> registry.createDynamicDimension(id, generator, type),
+                "create+properties", () -> registry.createDynamicDimension(id, generator, type, properties),
+                "load", () -> registry.loadDynamicDimension(id, generator, type),
+                "load+properties", () -> registry.loadDynamicDimension(id, generator, type, properties),
+                "delete", () -> registry.deleteDynamicDimension(id, TO_OVERWORLD),
+                "unload", () -> registry.unloadDynamicDimension(id, TO_OVERWORLD),
+                "startup loader", () -> loader.loadDynamicDimension(id, generator, type)
+        );
+        final List<String> failures = new ArrayList<>();
+        Thread thread = new Thread(() -> calls.forEach((name, call) -> {
+            try {
+                call.get();
+                failures.add(name + " was accepted off-thread");
+            } catch (IllegalStateException e) {
+                if (!e.getMessage().contains("server thread")) failures.add(name + " failed with an unexpected message: " + e.getMessage());
+            } catch (Throwable t) {
+                failures.add(name + " failed with " + t);
+            }
+        }), "dynamicdimensions-offthread-test");
+        thread.start();
+        try {
+            thread.join(10_000);
+        } catch (InterruptedException e) {
+            throw context.assertionException("interrupted");
+        }
+        context.assertFalse(thread.isAlive(), "off-thread caller should finish");
+        context.assertTrue(failures.isEmpty(), "off-thread calls: " + failures);
+        context.assertFalse(registry.anyDimensionExists(id), "off-thread calls must not register anything");
+        context.assertTrue(registry.getDimensionProperties(key(id)) == null, "off-thread calls must not set properties");
+        context.runAfterDelay(1, () -> {
+            context.assertFalse(registry.anyDimensionExists(id), "off-thread calls must not queue anything");
+            context.succeed();
+        });
+    }
+
+    /**
+     * Dimension callbacks may use the registry: a listener that throws does not stop the others, and a listener of
+     * the added event that deletes the new dimension and creates another one leaves everything consistent.
+     */
+    @GameTest(maxTicks = MAX_TICKS)
+    public void callbacksMayReenterTheRegistry(@NotNull GameTestHelper context) {
+        final MinecraftServer server = context.getLevel().getServer();
+        final DynamicDimensionRegistry registry = DynamicDimensionRegistry.from(server);
+        TestHooks.reenterDeleteQueued = false;
+        TestHooks.reenterCreated = false;
+        context.assertTrue(TestHooks.create(server, TestHooks.REENTER_A) != null, "create " + TestHooks.REENTER_A);
+
+        context.runAfterDelay(2, () -> {
+            context.assertTrue(TestHooks.reenterDeleteQueued, "the added listener should be able to delete the new dimension");
+            context.assertTrue(TestHooks.reenterCreated, "the added listener should be able to create another dimension");
+            assertGone(context, server, TestHooks.REENTER_A);
+            assertLoaded(context, server, TestHooks.REENTER_B);
+            context.assertTrue(registry.deleteDynamicDimension(TestHooks.REENTER_B, TO_OVERWORLD), "cleanup " + TestHooks.REENTER_B);
+            context.runAfterDelay(1, () -> {
+                assertGone(context, server, TestHooks.REENTER_B);
+                context.succeed();
+            });
+        });
+    }
+
+    /**
+     * A custom remover that throws, or that leaves the player in place, must not leave players in a removed level:
+     * they get the default destination (a safe spot found by vanilla's spawn finder).
+     */
+    @GameTest(maxTicks = MAX_TICKS)
+    public void evacuationFallsBackForBadRemovers(@NotNull GameTestHelper context) {
+        final MinecraftServer server = context.getLevel().getServer();
+        final Identifier id = id("evac_17");
+        createAndCheck(context, server, id);
+
+        context.runAfterDelay(1, () -> {
+            assertLoaded(context, server, id);
+            ServerLevel level = server.getLevel(key(id));
+            FakePlayer thrower = FakePlayer.get(level, new GameProfile(UUID.nameUUIDFromBytes("dynamicdimensions-thrower".getBytes()), "dd_thrower"));
+            FakePlayer stayer = FakePlayer.get(level, new GameProfile(UUID.nameUUIDFromBytes("dynamicdimensions-stayer".getBytes()), "dd_stayer"));
+            for (FakePlayer player : List.of(thrower, stayer)) {
+                player.snapTo(0.5, -60, 0.5);
+                level.addNewPlayer(player);
+            }
+            PlayerRemover bad = (srv, player) -> {
+                if (player == thrower) throw new IllegalStateException("deliberate remover failure");
+                // otherwise: do nothing and leave the player behind
+            };
+            context.assertTrue(DynamicDimensionRegistry.from(server).deleteDynamicDimension(id, bad), "delete " + id);
+
+            context.runAfterDelay(1, () -> {
+                assertGone(context, server, id);
+                ServerLevel overworld = server.overworld();
+                for (FakePlayer player : List.of(thrower, stayer)) {
+                    String name = player.getScoreboardName();
+                    context.assertTrue(player.level() == overworld, name + " should be in the overworld, was in " + player.level().dimension());
+                    context.assertTrue(overworld.players().contains(player), name + " should be tracked by the overworld");
+                    context.assertTrue(!player.isRemoved() && player.isAlive(), name + " should be alive and in the world");
+                    context.assertTrue(player.getY() >= overworld.getMinY(), name + " should not be below the world, y=" + player.getY());
+                    context.assertTrue(overworld.noCollision(player), name + " should not be inside blocks at " + player.blockPosition());
+                    overworld.removePlayerImmediately(player, Entity.RemovalReason.DISCARDED);
+                }
+                context.succeed();
+            });
+        });
+    }
+
+    /**
+     * The client-side mirror (pure registry operations): creates and removals are idempotent, a full sync rebuilds a
+     * diverged tail in the server's order, and an impossible sync throws before changing anything.
+     */
+    @GameTest
+    public void dimensionTypeMirrorReconciles(@NotNull GameTestHelper context) {
+        final MinecraftServer server = context.getLevel().getServer();
+        final Identifier a = id("mirror_a"), b = id("mirror_b"), c = id("mirror_c"), d = id("mirror_d");
+        MappedRegistry<DimensionType> registry = new MappedRegistry<>(Registries.DIMENSION_TYPE, Lifecycle.stable());
+        for (Identifier id : List.of(a, b, c)) {
+            registry.register(ResourceKey.create(Registries.DIMENSION_TYPE, id), createDimensionType(server), RegistrationInfo.BUILT_IN);
+        }
+        registry.freeze();
+
+        DimensionTypeMirror.applySync(registry, List.of(a, b, c), Map.of());
+        context.assertValueEqual(DimensionTypeMirror.ids(registry), List.of(a, b, c), "a matching sync changes nothing");
+
+        // b was removed and d added on the server while the client was not listening
+        DimensionType newC = createDimensionType(server);
+        DimensionTypeMirror.applySync(registry, List.of(a, c, d), Map.of(c, newC, d, createDimensionType(server)));
+        context.assertValueEqual(DimensionTypeMirror.ids(registry), List.of(a, c, d), "sync should rebuild the tail in server order");
+        context.assertTrue(registry.getValue(c) == newC, "re-registered entries should use the server's definition");
+        context.assertValueEqual(registry.getId(registry.getValue(d)), 2, "raw id of d");
+
+        try {
+            DimensionTypeMirror.applySync(registry, List.of(a, d), Map.of());
+            throw context.assertionException("a sync that moves d without its definition must fail");
+        } catch (IllegalStateException expected) {
+            context.assertValueEqual(DimensionTypeMirror.ids(registry), List.of(a, c, d), "a failed sync must not change the registry");
+        }
+
+        DimensionTypeMirror.applyCreate(registry, d, createDimensionType(server));
+        context.assertValueEqual(DimensionTypeMirror.ids(registry), List.of(a, c, d), "re-creating a known type is a no-op");
+        DimensionTypeMirror.applyRemove(registry, c);
+        DimensionTypeMirror.applyRemove(registry, c);
+        context.assertValueEqual(DimensionTypeMirror.ids(registry), List.of(a, d), "removing a type twice removes it once");
+        context.assertValueEqual(registry.getId(registry.getValue(d)), 1, "raw ids shift down after a middle removal");
+        context.succeed();
     }
 
     private static void command(GameTestHelper context, MinecraftServer server, String command) {

@@ -26,6 +26,7 @@ import dev.galacticraft.dynamicdimensions.api.PlayerRemover;
 import dev.galacticraft.dynamicdimensions.api.event.DynamicDimensionLoadCallback;
 import dev.galacticraft.dynamicdimensions.impl.Constants;
 import dev.galacticraft.dynamicdimensions.impl.command.DynamicDimensionsCommands;
+import dev.galacticraft.dynamicdimensions.impl.gametest.TestHooks;
 import net.fabricmc.fabric.api.client.gametest.v1.FabricClientGameTest;
 import net.fabricmc.fabric.api.client.gametest.v1.context.ClientGameTestContext;
 import net.fabricmc.fabric.api.client.gametest.v1.context.TestDedicatedServerConnection;
@@ -53,6 +54,8 @@ import net.minecraft.world.level.portal.TeleportTransition;
 import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.ApiStatus;
 
+import java.util.List;
+
 /**
  * Client GameTests, played like a player would:
  * <ol>
@@ -63,7 +66,16 @@ import org.jetbrains.annotations.ApiStatus;
  *     blocks intact (screenshot); without the callback the player falls back to the overworld;</li>
  *     <li>dedicated server (real network connection, so sync payloads go through their codecs): a dimension created
  *     before the client joins arrives through configuration-phase registry sync, one created while connected arrives
- *     through the create payload; both are entered and deleted.</li>
+ *     through the create payload; both are entered and deleted. Then, over the same real connection:
+ *     <ul>
+ *         <li>a dimension is removed from the middle of the registry and, in the same server task, the player is sent
+ *         into a dimension registered after it (whose raw id the removal shifts);</li>
+ *         <li>a listener of the added event creates another dimension (nested creation);</li>
+ *         <li>dimensions are created and removed while a player is still in the configuration phase, after the
+ *         registry sync it received there;</li>
+ *         <li>a player rejoins the server while the dimension they logged out in is removed during their
+ *         configuration phase, and is spawned in the overworld.</li>
+ *     </ul></li>
  * </ol>
  * After every step the client's dimension-type registry must match the server's id-for-id.
  */
@@ -172,8 +184,135 @@ public final class DynamicDimensionsClientGametest implements FabricClientGameTe
                 // the early dimension now sits after a removed id; it must still resolve and render
                 buildAndEnter(context, server, connection, early);
                 deleteAndCheckEvacuated(context, server, connection, early, "dedicated early");
+
+                middleRemovalThenTeleport(context, server, connection);
+                nestedCreation(context, server, connection);
             }
+
+            changesDuringConfiguration(context, server);
+            spawnLevelRemovedDuringConfiguration(context, server);
         }
+    }
+
+    /**
+     * Removing b out of [a, b, c] shifts c's raw id down by one. The removal and the respawn packet that sends the
+     * player into c (which names c's dimension type by raw id) leave the server in the same task, so the client must
+     * have applied the removal before it decodes the respawn packet.
+     */
+    private static void middleRemovalThenTeleport(ClientGameTestContext context, TestDedicatedServerContext server, TestServerConnection connection) {
+        Identifier a = id("client_ds_a"), b = id("client_ds_b"), c = id("client_ds_c");
+        for (Identifier id : List.of(a, b, c)) createOnServer(server, id);
+        for (Identifier id : List.of(a, b, c)) waitClientKnows(context, id);
+        assertRegistriesMatch(context, server, "dedicated before middle removal");
+        int before = server.computeOnServer(s -> rawId(s, c));
+
+        server.runOnServer(s -> {
+            ServerLevel level = s.getLevel(key(c));
+            level.setBlock(MARKER, Blocks.GLOWSTONE.defaultBlockState(), 3);
+            check(DynamicDimensionRegistry.from(s).deleteDynamicDimension(b, PlayerRemover.DEFAULT), "delete " + b);
+            ServerPlayer player = s.getPlayerList().getPlayers().getFirst();
+            player.teleport(new TeleportTransition(level, new Vec3(0.5, FLOOR_Y, 0.5), Vec3.ZERO, 0, 10, TeleportTransition.DO_NOTHING));
+        });
+        server.waitFor(s -> s.getLevel(key(b)) == null && !s.registryAccess().lookupOrThrow(Registries.DIMENSION_TYPE).containsKey(b));
+        check(server.computeOnServer(s -> rawId(s, c)) == before - 1, "removing b should shift c's raw id down by one");
+        context.waitFor(client -> client.level != null && client.level.dimension() == key(c) && client.gui.screen() == null && client.player != null);
+        connection.waitForChunksRender();
+        context.runOnClient(client -> {
+            check(client.level.dimensionTypeRegistration().is(c), "client level should use c's dimension type after b was removed, got " + client.level.dimensionTypeRegistration());
+            check(client.level.getBlockState(MARKER).is(Blocks.GLOWSTONE), "client should see the marker placed in " + c);
+            check(!client.getConnection().levels().contains(key(b)), "client should have forgotten " + b);
+        });
+        assertRegistriesMatch(context, server, "dedicated after middle removal");
+        context.takeScreenshot("dynamicdimensions-dedicated-after-middle-removal");
+
+        deleteAndCheckEvacuated(context, server, connection, c, "dedicated c");
+        deleteAndCheckEvacuated(context, server, connection, a, "dedicated a");
+    }
+
+    /** A dimension created from a listener of the added event reaches the client after its parent, in server order. */
+    private static void nestedCreation(ClientGameTestContext context, TestDedicatedServerContext server, TestServerConnection connection) {
+        Identifier parent = id("client_ds_parent"), child = id("client_ds_child");
+        TestHooks.nestedCreated = false;
+        TestHooks.nestedChild = child;
+        TestHooks.nestedParent = parent;
+        createOnServer(server, parent);
+        server.waitFor(s -> s.getLevel(key(child)) != null);
+        check(TestHooks.nestedCreated, "the added listener should have created " + child);
+        waitClientKnows(context, parent);
+        waitClientKnows(context, child);
+        assertRegistriesMatch(context, server, "dedicated after nested create");
+        deleteAndCheckEvacuated(context, server, connection, parent, "dedicated nested parent");
+        deleteAndCheckEvacuated(context, server, connection, child, "dedicated nested child");
+    }
+
+    /**
+     * While the player is in the configuration phase (after the registry sync it received there, before it is in the
+     * player list) one dimension is created and another is removed. Neither change reaches the player through the
+     * play-phase payloads, so the join-time sync and the re-sent create payload must reconcile them.
+     */
+    private static void changesDuringConfiguration(ClientGameTestContext context, TestDedicatedServerContext server) {
+        Identifier mid = id("client_ds_mid"), late = id("client_ds_late");
+        createOnServer(server, mid);
+        TestHooks.onSpawnChosen = s -> {
+            check(s.getPlayerList().getPlayers().isEmpty(), "the hook should run before the player is in the player list");
+            check(TestHooks.create(s, late) != null, "create " + late + " during configuration");
+            check(DynamicDimensionRegistry.from(s).deleteDynamicDimension(mid, PlayerRemover.DEFAULT), "delete " + mid + " during configuration");
+        };
+        try (TestDedicatedServerConnection connection = server.connect()) {
+            waitInOverworld(context, connection);
+            check(TestHooks.onSpawnChosen == null, "the configuration-phase hook should have run");
+            waitClientKnows(context, late);
+            server.waitFor(s -> s.getLevel(key(mid)) == null);
+            context.waitFor(client -> !client.getConnection().registryAccess().lookupOrThrow(Registries.DIMENSION_TYPE).containsKey(mid)
+                    && !client.getConnection().levels().contains(key(mid)));
+            assertRegistriesMatch(context, server, "dedicated after configuration-phase changes");
+            buildAndEnter(context, server, connection, late);
+            context.takeScreenshot("dynamicdimensions-dedicated-created-during-configuration");
+            deleteAndCheckEvacuated(context, server, connection, late, "dedicated late");
+        } finally {
+            TestHooks.onSpawnChosen = null;
+        }
+    }
+
+    /**
+     * The player logs out inside a dimension; when they reconnect, that dimension is removed after their spawn level
+     * was chosen (during configuration). They must be spawned in the overworld instead of in the closed level.
+     */
+    private static void spawnLevelRemovedDuringConfiguration(ClientGameTestContext context, TestDedicatedServerContext server) {
+        Identifier rejoin = id("client_ds_rejoin");
+        createOnServer(server, rejoin);
+        try (TestDedicatedServerConnection connection = server.connect()) {
+            waitInOverworld(context, connection);
+            waitClientKnows(context, rejoin);
+            buildAndEnter(context, server, connection, rejoin);
+            // disconnect with the player inside the dimension
+        }
+        server.waitFor(s -> s.getPlayerList().getPlayers().isEmpty());
+
+        TestHooks.onSpawnChosen = s -> check(DynamicDimensionRegistry.from(s).deleteDynamicDimension(rejoin, PlayerRemover.DEFAULT),
+                "delete " + rejoin + " during configuration");
+        try (TestDedicatedServerConnection connection = server.connect()) {
+            waitInOverworld(context, connection);
+            check(TestHooks.onSpawnChosen == null, "the configuration-phase hook should have run");
+            server.waitFor(s -> s.getLevel(key(rejoin)) == null);
+            check(server.computeOnServer(s -> s.getPlayerList().getPlayers().size() == 1
+                    && s.getPlayerList().getPlayers().getFirst().level().dimension() == Level.OVERWORLD), "rejoining player should be in the overworld");
+            check(server.computeOnServer(s -> {
+                ServerPlayer player = s.getPlayerList().getPlayers().getFirst();
+                return s.overworld().noCollision(player) && player.getY() >= s.overworld().getMinY();
+            }), "rejoining player should be spawned at a safe spot");
+            check(!clientKnows(context, rejoin), "client should not know the removed " + rejoin);
+            context.runOnClient(client -> check(client.getConnection().getConnection().isConnected(), "client should still be connected"));
+            assertRegistriesMatch(context, server, "dedicated after spawn level removal");
+            context.takeScreenshot("dynamicdimensions-dedicated-rejoined-after-spawn-level-removed");
+        } finally {
+            TestHooks.onSpawnChosen = null;
+        }
+    }
+
+    private static int rawId(MinecraftServer server, Identifier id) {
+        Registry<DimensionType> types = server.registryAccess().lookupOrThrow(Registries.DIMENSION_TYPE);
+        return types.getId(types.getValue(id));
     }
 
     private static void waitInOverworld(ClientGameTestContext context, TestServerConnection connection) {

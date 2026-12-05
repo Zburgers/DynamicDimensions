@@ -21,6 +21,7 @@
  */
 package dev.galacticraft.dynamicdimensions.impl.gametest;
 
+import dev.galacticraft.dynamicdimensions.api.event.DimensionAddedCallback;
 import dev.galacticraft.dynamicdimensions.impl.Constants;
 import net.fabricmc.api.ModInitializer;
 import org.jetbrains.annotations.ApiStatus;
@@ -28,11 +29,18 @@ import org.jetbrains.annotations.ApiStatus;
 /**
  * The debug commands are off by default ({@code enable_commands: false} in {@code config/dynamic_dimensions.json}).
  * Turn them on for the test runtime only; commands are registered later, when the server is constructed.
+ * Also registers the dimension callbacks used by the tests (see {@link TestHooks}).
  */
 @ApiStatus.Internal
 public final class DynamicDimensionsTestInit implements ModInitializer {
     @Override
     public void onInitialize() {
         Constants.CONFIG.enableCommands(true);
+        // A failing listener must not stop the listeners after it or the library's bookkeeping.
+        DimensionAddedCallback.register((key, level) -> {
+            if (key.identifier().equals(TestHooks.REENTER_A)) throw new IllegalStateException("deliberate test listener failure");
+        });
+        // Listeners may create and delete dimensions (re-entrant use of the registry).
+        DimensionAddedCallback.register(TestHooks::onDimensionAdded);
     }
 }

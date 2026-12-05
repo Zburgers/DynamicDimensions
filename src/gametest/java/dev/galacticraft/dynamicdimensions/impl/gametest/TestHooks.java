@@ -1,0 +1,95 @@
+/*
+ * Copyright (c) 2021-2026 Team Galacticraft
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+package dev.galacticraft.dynamicdimensions.impl.gametest;
+
+import dev.galacticraft.dynamicdimensions.api.DynamicDimensionRegistry;
+import dev.galacticraft.dynamicdimensions.api.PlayerRemover;
+import dev.galacticraft.dynamicdimensions.impl.Constants;
+import dev.galacticraft.dynamicdimensions.impl.command.DynamicDimensionsCommands;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.levelgen.FlatLevelSource;
+import net.minecraft.world.level.levelgen.flat.FlatLevelGeneratorSettings;
+import org.jetbrains.annotations.ApiStatus;
+import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
+
+import java.util.function.Consumer;
+
+/**
+ * Shared state between the test entrypoints, the test-only mixins and the tests. The client GameTest's dedicated server
+ * runs in the same JVM, so these statics are seen by both sides.
+ */
+@ApiStatus.Internal
+public final class TestHooks {
+    /** Added callbacks of this dimension throw from one listener, then delete it and create {@link #REENTER_B} from another. */
+    public static final Identifier REENTER_A = id("reenter_a");
+    public static final Identifier REENTER_B = id("reenter_b");
+    public static volatile boolean reenterDeleteQueued;
+    public static volatile boolean reenterCreated;
+
+    /** When a dimension with id {@code nestedParent} is added, a listener creates {@code nestedChild}. */
+    public static volatile @Nullable Identifier nestedParent;
+    public static volatile @Nullable Identifier nestedChild;
+    public static volatile boolean nestedCreated;
+
+    /** Run (once) on the server thread when the next joining player's {@code PrepareSpawnTask} has chosen a spawn level. */
+    public static volatile @Nullable Consumer<MinecraftServer> onSpawnChosen;
+
+    private TestHooks() {}
+
+    public static @NotNull Identifier id(String path) {
+        return Identifier.fromNamespaceAndPath(Constants.MOD_ID, path);
+    }
+
+    public static @NotNull ResourceKey<Level> key(Identifier id) {
+        return ResourceKey.create(Registries.DIMENSION, id);
+    }
+
+    public static @NotNull FlatLevelSource flatGenerator(MinecraftServer server) {
+        var access = server.registryAccess();
+        return new FlatLevelSource(FlatLevelGeneratorSettings.getDefault(access.lookupOrThrow(Registries.BIOME),
+                access.lookupOrThrow(Registries.STRUCTURE_SET), access.lookupOrThrow(Registries.PLACED_FEATURE)));
+    }
+
+    public static @Nullable ServerLevel create(MinecraftServer server, Identifier id) {
+        return DynamicDimensionRegistry.from(server).createDynamicDimension(id, flatGenerator(server), DynamicDimensionsCommands.copyOverworldType(server.registryAccess()));
+    }
+
+    static void onDimensionAdded(ResourceKey<Level> key, ServerLevel level) {
+        MinecraftServer server = level.getServer();
+        if (key.identifier().equals(REENTER_A)) {
+            reenterDeleteQueued = DynamicDimensionRegistry.from(server).deleteDynamicDimension(REENTER_A, PlayerRemover.DEFAULT);
+            reenterCreated = create(server, REENTER_B) != null;
+        }
+        Identifier parent = nestedParent;
+        Identifier child = nestedChild;
+        if (parent != null && child != null && key.identifier().equals(parent)) {
+            nestedParent = null;
+            nestedCreated = create(server, child) != null;
+        }
+    }
+}
