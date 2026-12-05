@@ -4,11 +4,13 @@
   "package": "dev.galacticraft.dynamicdimensions.impl.mixin",
   "compatibilityLevel": "JAVA_25",
   "mixins": [
+    "IOWorkerMixin",
     "MappedRegistryAccessor",
     "MinecraftServerAccessor",
     "MinecraftServerMixin",
     "PlayerListMixin",
-    "PrepareSpawnTaskMixin"
+    "PrepareSpawnTaskMixin",
+    "SavedDataStorageMixin"
   ],
   "injectors": {
     "defaultRequire": 1
