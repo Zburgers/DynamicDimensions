@@ -40,12 +40,22 @@ import org.jetbrains.annotations.ApiStatus;
 public final class DynamicDimensionsFabric implements ModInitializer {
     public static final Event<DimensionAddedCallback> DIMENSION_ADDED_EVENT = EventFactory.createArrayBacked(DimensionAddedCallback.class, t -> (key, level) -> {
         for (DimensionAddedCallback callback : t) {
-            callback.dimensionAdded(key, level);
+            try {
+                callback.dimensionAdded(key, level);
+            } catch (RuntimeException e) {
+                // the level is already live; one listener must not stop the others or the library's bookkeeping
+                Constants.LOGGER.error("DimensionAddedCallback {} failed for {}", callback, key.identifier(), e);
+            }
         }
     });
     public static final Event<DimensionRemovedCallback> DIMENSION_REMOVED_EVENT = EventFactory.createArrayBacked(DimensionRemovedCallback.class, t -> (key, level) -> {
         for (DimensionRemovedCallback callback : t) {
-            callback.dimensionRemoved(key, level);
+            try {
+                callback.dimensionRemoved(key, level);
+            } catch (RuntimeException e) {
+                // the level is already saved and about to close; one listener must not stop the removal
+                Constants.LOGGER.error("DimensionRemovedCallback {} failed for {}", callback, key.identifier(), e);
+            }
         }
     });
     public static final Event<DynamicDimensionLoadCallback> DIMENSION_LOAD_EVENT = EventFactory.createArrayBacked(DynamicDimensionLoadCallback.class, t -> (server, loader) -> {
@@ -56,8 +66,8 @@ public final class DynamicDimensionsFabric implements ModInitializer {
 
     @Override
     public void onInitialize() {
-        // enable_commands is checked when the dispatcher is built (DynamicDimensionsCommands#register), so the
-        // setting may still be changed after mod init, e.g. through DynamicDimensionsConfig#enableCommands.
+        // config/dynamic_dimensions.json is read once, at startup. enable_commands / command_permission_level are read
+        // from the loaded config whenever the server builds its command dispatcher (server start and /reload).
         if (FabricLoader.getInstance().isModLoaded("fabric-command-api-v2")) {
             registerCommandCallback();
         } else if (Constants.CONFIG.enableCommands()) {

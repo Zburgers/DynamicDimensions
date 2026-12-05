@@ -36,7 +36,9 @@ loom {
     }
 }
 
-// Fabric API modules the library itself uses. Consumers get these transitively through the POM.
+// Fabric API modules the library compiles against. They are compileOnly so the POM does not list them next to the
+// full fabric-api they are part of: at runtime the library requires full Fabric API (fabric.mod.json "fabric-api"),
+// which the POM declares with runtime scope. Nothing Fabric-specific appears in the public API.
 def fabricModules = [
         'fabric-api-base',
         'fabric-command-api-v2',
@@ -49,9 +51,9 @@ dependencies {
     implementation "net.fabricmc:fabric-loader:${project.loader_version}"
 
     fabricModules.each {
-        implementation fabricApi.module(it, project.fabric_api_version)
+        compileOnly fabricApi.module(it, project.fabric_api_version)
     }
-    // full Fabric API only for the dev/test runtime (matches what players install)
+    // full Fabric API: the dev/test runtime and the published runtime dependency (matches fabric.mod.json)
     runtimeOnly "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
 }
 

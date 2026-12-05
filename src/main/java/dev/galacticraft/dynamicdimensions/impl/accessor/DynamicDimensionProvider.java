@@ -19,25 +19,14 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
-
 package dev.galacticraft.dynamicdimensions.impl.accessor;
 
-import dev.galacticraft.dynamicdimensions.api.DynamicDimensionRegistry;
-import dev.galacticraft.dynamicdimensions.api.PlayerRemover;
-import net.minecraft.resources.ResourceKey;
-import net.minecraft.server.level.ServerLevel;
-import net.minecraft.world.level.Level;
+import dev.galacticraft.dynamicdimensions.impl.DynamicDimensionRegistryImpl;
 import org.jetbrains.annotations.NotNull;
-import org.jetbrains.annotations.Nullable;
 
+/**
+ * Implemented by {@code MinecraftServer} (see {@code MinecraftServerMixin}).
+ */
 public interface DynamicDimensionProvider {
-    void dynamicdimensions$removeLevel(ResourceKey<Level> key, @Nullable PlayerRemover removalMode, boolean removeFiles);
-
-    void dynamicdimensions$deleteLevelData(ResourceKey<Level> key);
-
-    boolean dynamicdimensions$isIdPendingCreation(@NotNull ResourceKey<Level> key);
-
-    void dynamicdimensions$registerLevel(ServerLevel level);
-
-    @NotNull DynamicDimensionRegistry dynamicdimensions$registry();
+    @NotNull DynamicDimensionRegistryImpl dynamicdimensions$registry();
 }

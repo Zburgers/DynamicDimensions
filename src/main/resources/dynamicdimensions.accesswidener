@@ -4,3 +4,13 @@ accessible	method	net/minecraft/core/Holder$Reference	bindValue	(Ljava/lang/Obje
 accessible	method	net/minecraft/core/Holder$Reference	bindTags	(Ljava/util/Collection;)V
 # Used to strip removed entries from (datapack-defined) tags when a dynamic dimension is unregistered
 accessible	method	net/minecraft/core/HolderSet$Named	bind	(Ljava/util/List;)V
+# Used to wait until every connection has encoded the packets queued before a dimension type is removed
+accessible	field	net/minecraft/network/Connection	channel	Lio/netty/channel/Channel;
+# Used to re-run the spawn selection of a joining player whose spawn level was removed during the configuration phase
+accessible	class	net/minecraft/server/network/config/PrepareSpawnTask$State
+accessible	class	net/minecraft/server/network/config/PrepareSpawnTask$Preparing
+accessible	class	net/minecraft/server/network/config/PrepareSpawnTask$Ready
+accessible	field	net/minecraft/server/network/config/PrepareSpawnTask	state	Lnet/minecraft/server/network/config/PrepareSpawnTask$State;
+accessible	method	net/minecraft/server/network/config/PrepareSpawnTask$Preparing	<init>	(Lnet/minecraft/server/network/config/PrepareSpawnTask;Lnet/minecraft/server/level/ServerLevel;Ljava/util/concurrent/CompletableFuture;Lnet/minecraft/world/phys/Vec2;)V
+accessible	field	net/minecraft/server/network/config/PrepareSpawnTask$Preparing	spawnLevel	Lnet/minecraft/server/level/ServerLevel;
+accessible	field	net/minecraft/server/network/config/PrepareSpawnTask$Ready	spawnLevel	Lnet/minecraft/server/level/ServerLevel;

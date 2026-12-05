@@ -6,7 +6,9 @@
   "mixins": [
     "MappedRegistryAccessor",
     "MinecraftServerAccessor",
-    "MinecraftServerMixin"
+    "MinecraftServerMixin",
+    "PlayerListMixin",
+    "PrepareSpawnTaskMixin"
   ],
   "injectors": {
     "defaultRequire": 1

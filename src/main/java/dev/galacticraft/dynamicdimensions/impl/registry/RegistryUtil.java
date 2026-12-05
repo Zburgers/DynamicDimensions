@@ -123,6 +123,8 @@ public final class RegistryUtil {
             }
             if (changed) set.bind(contents);
         }
+        // the removed holder itself must not keep answering is(tag) for anyone still holding it
+        holder.bindTags(List.of());
 
         if (accessor.getUnregisteredIntrusiveHolders() != null) {
             accessor.getUnregisteredIntrusiveHolders().remove(value);

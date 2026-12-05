@@ -35,4 +35,5 @@ public interface Constants {
 
     Identifier CREATE_DIMENSION_PACKET = Identifier.fromNamespaceAndPath(MOD_ID, "create_dimension");
     Identifier REMOVE_DIMENSION_PACKET = Identifier.fromNamespaceAndPath(MOD_ID, "remove_dimension");
+    Identifier SYNC_DIMENSIONS_PACKET = Identifier.fromNamespaceAndPath(MOD_ID, "sync_dimensions");
 }

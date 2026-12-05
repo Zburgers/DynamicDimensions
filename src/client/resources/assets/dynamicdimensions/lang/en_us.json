@@ -1,6 +1,12 @@
 {
   "command.dynamicdimensions.create.error": "Cannot create a dimension with this id!",
+  "command.dynamicdimensions.create.success": "Created dimension %s",
+  "command.dynamicdimensions.load.success": "Loaded dimension %s",
   "command.dynamicdimensions.delete.error": "Cannot destroy this dimension!",
+  "command.dynamicdimensions.delete.failed": "Removing the dimension failed; see the server log.",
+  "command.dynamicdimensions.delete.success": "Deleted dimension %s",
+  "command.dynamicdimensions.unload.success": "Unloaded dimension %s",
+  "command.dynamicdimensions.remove.queued": "Dimension %s will be removed at the start of the next tick",
   "command.dynamicdimensions.delete.removed": "Dimension %s was removed.",
   "dynamicdimensions.dimension_disconnect": "The dimension you were in was deleted."
 }

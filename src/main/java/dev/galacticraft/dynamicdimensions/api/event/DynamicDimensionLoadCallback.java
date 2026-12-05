@@ -30,6 +30,7 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.dimension.DimensionType;
 import org.jetbrains.annotations.ApiStatus;
@@ -74,8 +75,21 @@ public interface DynamicDimensionLoadCallback {
          * @return the newly loaded level
          */
         default @NotNull ServerLevel loadDynamicDimension(@NotNull Identifier id, @NotNull ChunkGenerator chunkGenerator, @NotNull DimensionType type, @NotNull DynamicDimensionProperties properties, @NotNull MinecraftServer server) {
-            DynamicDimensionRegistry.from(server).setDimensionProperties(ResourceKey.create(Registries.DIMENSION, id), properties);
-            return this.loadDynamicDimension(id, chunkGenerator, type);
+            DynamicDimensionRegistry registry = DynamicDimensionRegistry.from(server);
+            ResourceKey<Level> key = ResourceKey.create(Registries.DIMENSION, id);
+            DynamicDimensionProperties previous = registry.getDimensionProperties(key);
+            registry.setDimensionProperties(key, properties);
+            try {
+                return this.loadDynamicDimension(id, chunkGenerator, type);
+            } catch (RuntimeException | Error e) {
+                // a rejected id must not lose the properties that already belonged to it
+                if (previous != null) {
+                    registry.setDimensionProperties(key, previous);
+                } else {
+                    registry.clearDimensionProperties(key);
+                }
+                throw e;
+            }
         }
     }
 }

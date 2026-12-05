@@ -19,40 +19,94 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
-
 package dev.galacticraft.dynamicdimensions.impl.client.network;
 
+import dev.galacticraft.dynamicdimensions.impl.Constants;
 import dev.galacticraft.dynamicdimensions.impl.network.S2CPackets;
-import dev.galacticraft.dynamicdimensions.impl.registry.RegistryUtil;
+import io.netty.handler.codec.DecoderException;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientPacketListener;
+import net.minecraft.core.Registry;
+import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.level.dimension.DimensionType;
 import org.jetbrains.annotations.ApiStatus;
+import org.jetbrains.annotations.NotNull;
+
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 @ApiStatus.Internal
 public final class S2CPacketReceivers {
+    /**
+     * How long the network thread waits for the client thread to apply a registry change. On timeout the change is
+     * applied by the play-phase handler instead (ordered with vanilla packets, but after later packets were decoded).
+     */
+    private static final long APPLY_TIMEOUT_SECONDS = 5;
+
     private S2CPacketReceivers() {}
 
     public static void registerReceivers() {
+        S2CPackets.decodeHook = S2CPacketReceivers::applyWhileDecoding;
+
         // Fabric runs play payload handlers on the client thread, in order with vanilla packets.
         ClientPlayNetworking.registerGlobalReceiver(S2CPackets.CreateDimension.TYPE, (payload, context) -> {
             ClientPacketListener handler = context.client().getConnection();
             if (handler == null) return;
-            if (!sharesServerRegistries(context.client())) {
-                RegistryUtil.registerUnfreezeExact(handler.registryAccess().lookupOrThrow(Registries.DIMENSION_TYPE), payload.id(), payload.dimensionType());
-            }
+            applyNow(context.client(), payload, handler.registryAccess());
             handler.levels().add(ResourceKey.create(Registries.DIMENSION, payload.id()));
         });
         ClientPlayNetworking.registerGlobalReceiver(S2CPackets.RemoveDimension.TYPE, (payload, context) -> {
             ClientPacketListener handler = context.client().getConnection();
             if (handler == null) return;
-            if (!sharesServerRegistries(context.client())) {
-                RegistryUtil.unregister(handler.registryAccess().lookupOrThrow(Registries.DIMENSION_TYPE), payload.id());
-            }
+            applyNow(context.client(), payload, handler.registryAccess());
             handler.levels().remove(ResourceKey.create(Registries.DIMENSION, payload.id()));
         });
+        // The level list is replaced by the login packet that follows, so only the registry needs reconciling (a level
+        // that is still pending creation at login is announced again with a create payload when it is added).
+        ClientPlayNetworking.registerGlobalReceiver(S2CPackets.SyncDimensions.TYPE, (payload, context) -> {
+            ClientPacketListener handler = context.client().getConnection();
+            if (handler == null) return;
+            applyNow(context.client(), payload, handler.registryAccess());
+        });
+    }
+
+    /**
+     * Network thread, right after the payload was decoded and before the next packet is: apply the registry change on
+     * the client thread and wait for it, so packets after this one decode raw ids against the updated registry.
+     */
+    private static void applyWhileDecoding(@NotNull S2CPackets.DimensionPayload payload) {
+        Minecraft client = Minecraft.getInstance();
+        if (client == null || sharesServerRegistries(client)) return;
+        RegistryAccess access = payload.decodedWith();
+        if (access == null) return;
+        Registry<DimensionType> registry = S2CPackets.dimensionTypes(access);
+        if (client.isSameThread()) {
+            payload.applyOnce(registry);
+            return;
+        }
+        CompletableFuture<Void> applied = client.submit(() -> {
+            payload.applyOnce(registry);
+        });
+        try {
+            applied.get(APPLY_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        } catch (TimeoutException e) {
+            Constants.LOGGER.warn("Client thread did not apply {} within {} s; it will be applied when the payload is handled", payload.type().id(), APPLY_TIMEOUT_SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (ExecutionException e) {
+            throw new DecoderException("Failed to apply " + payload.type().id(), e.getCause());
+        }
+    }
+
+    private static void applyNow(@NotNull Minecraft client, @NotNull S2CPackets.DimensionPayload payload, @NotNull RegistryAccess handlerAccess) {
+        if (sharesServerRegistries(client)) return;
+        RegistryAccess access = payload.decodedWith() != null ? payload.decodedWith() : handlerAccess;
+        payload.applyOnce(S2CPackets.dimensionTypes(access));
     }
 
     /**

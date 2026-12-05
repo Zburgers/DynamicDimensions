@@ -25,6 +25,7 @@ package dev.galacticraft.dynamicdimensions.impl.fabric.config;
 import com.google.gson.FieldNamingPolicy;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonParseException;
 import com.google.gson.annotations.Expose;
 import dev.galacticraft.dynamicdimensions.impl.Constants;
 import dev.galacticraft.dynamicdimensions.impl.config.DynamicDimensionsConfig;
@@ -47,6 +48,8 @@ public final class DynamicDimensionsConfigImpl implements DynamicDimensionsConfi
             .setPrettyPrinting()
             .setFieldNamingPolicy(FieldNamingPolicy.LOWER_CASE_WITH_UNDERSCORES)
             .create();
+    public static final int MIN_PERMISSION_LEVEL = 0;
+    public static final int MAX_PERMISSION_LEVEL = 4;
     @Expose
     private boolean enableCommands;
     @Expose
@@ -61,21 +64,25 @@ public final class DynamicDimensionsConfigImpl implements DynamicDimensionsConfi
         this.commandPermissionLevel = commandPermissionLevel;
     }
 
+    /**
+     * Reads {@code config/dynamic_dimensions.json} (writing the defaults if it does not exist). Called once, at mod
+     * initialisation; the file is not re-read afterwards.
+     */
     public static @NotNull DynamicDimensionsConfigImpl create() {
         File file = FabricLoader.getInstance().getConfigDir().resolve("dynamic_dimensions.json").toFile();
         if (file.exists()) {
+            DynamicDimensionsConfigImpl config;
             try (FileReader json = new FileReader(file, StandardCharsets.UTF_8)) {
-                DynamicDimensionsConfigImpl config = GSON.fromJson(json, DynamicDimensionsConfigImpl.class);
-                if (config != null) {
-                    return config;
-                } else {
-                    throw new RuntimeException("Dynamic Dimensions: Failed to read configuration file!");
-                }
-            } catch (IOException e) {
-                throw new RuntimeException("Dynamic Dimensions: Failed to read configuration file!", e);
+                config = GSON.fromJson(json, DynamicDimensionsConfigImpl.class);
+            } catch (IOException | JsonParseException e) {
+                throw new RuntimeException("Dynamic Dimensions: failed to read configuration file " + file + ": " + e.getMessage(), e);
             }
+            if (config == null) {
+                throw new RuntimeException("Dynamic Dimensions: configuration file " + file + " is empty");
+            }
+            config.sanitize(file);
+            return config;
         } else {
-            file.getParentFile().mkdirs();
             DynamicDimensionsConfigImpl config = new DynamicDimensionsConfigImpl();
             try {
                 Files.createDirectories(FabricLoader.getInstance().getConfigDir());
@@ -87,6 +94,25 @@ public final class DynamicDimensionsConfigImpl implements DynamicDimensionsConfi
             }
             return config;
         }
+    }
+
+    private void sanitize(File file) {
+        this.commandPermissionLevel = sanitizePermissionLevel(this.commandPermissionLevel, file.toString());
+    }
+
+    /**
+     * Fails closed: an out-of-range permission level becomes {@link #MAX_PERMISSION_LEVEL} (owners only) instead of
+     * being clamped down to 0 (everyone) by {@code PermissionLevel.byId}.
+     */
+    public static int sanitizePermissionLevel(int value, @NotNull String source) {
+        if (isValidPermissionLevel(value)) return value;
+        Constants.LOGGER.warn("Invalid command_permission_level {} in {} (expected {}..{}); using {}",
+                value, source, MIN_PERMISSION_LEVEL, MAX_PERMISSION_LEVEL, MAX_PERMISSION_LEVEL);
+        return MAX_PERMISSION_LEVEL;
+    }
+
+    public static boolean isValidPermissionLevel(int value) {
+        return value >= MIN_PERMISSION_LEVEL && value <= MAX_PERMISSION_LEVEL;
     }
 
     @Override
@@ -106,6 +132,9 @@ public final class DynamicDimensionsConfigImpl implements DynamicDimensionsConfi
 
     @Override
     public void commandPermissionLevel(int value) {
+        if (!isValidPermissionLevel(value)) {
+            throw new IllegalArgumentException("command permission level must be " + MIN_PERMISSION_LEVEL + ".." + MAX_PERMISSION_LEVEL + ", got " + value);
+        }
         this.commandPermissionLevel = value;
     }
 
@@ -113,7 +142,7 @@ public final class DynamicDimensionsConfigImpl implements DynamicDimensionsConfi
     @Override
     public @NotNull String toString() {
         return "DynamicDimensionsConfigImpl{" +
-                ", enableCommands=" + enableCommands +
+                "enableCommands=" + enableCommands +
                 ", commandPermissionLevel=" + commandPermissionLevel +
                 '}';
     }
