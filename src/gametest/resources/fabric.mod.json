@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "dynamicdimensions-test",
+  "version": "1.0.0",
+  "name": "Dynamic Dimensions Tests",
+  "environment": "*",
+  "entrypoints": {
+    "main": ["dev.galacticraft.dynamicdimensions.impl.gametest.DynamicDimensionsTestInit"],
+    "fabric-gametest": ["dev.galacticraft.dynamicdimensions.impl.gametest.DynamicDimensionsGametest"],
+    "fabric-client-gametest": ["dev.galacticraft.dynamicdimensions.impl.gametest.client.DynamicDimensionsClientGametest"]
+  },
+  "depends": {
+    "fabricloader": ">=0.19.3",
+    "minecraft": "~26.2",
+    "java": ">=25",
+    "fabric-api": "*",
+    "dynamicdimensions": "*"
+  }
+}
