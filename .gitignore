@@ -235,3 +235,6 @@ gradle-app.setting
 # Fabric/NeoForge
 fabric/run/
 neoforge/run/
+
+# single-module dev runtime
+run/

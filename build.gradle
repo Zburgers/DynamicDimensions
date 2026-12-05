@@ -1,0 +1,147 @@
+plugins {
+    id 'net.fabricmc.fabric-loom' version "${loom_version}"
+    id 'maven-publish'
+}
+
+version = project.mod_version
+group = project.maven_group
+description = project.mod_description
+
+base {
+    archivesName = project.archives_base_name
+}
+
+repositories {
+    maven { url = 'https://maven.fabricmc.net/' }
+    mavenCentral()
+}
+
+loom {
+    splitEnvironmentSourceSets()
+    accessWidenerPath = file("src/main/resources/${project.mod_id}.accesswidener")
+
+    mods {
+        "${project.mod_id}" {
+            sourceSet sourceSets.main
+            sourceSet sourceSets.client
+        }
+    }
+
+    runs {
+        configureEach {
+            // fail loudly if any mixin target drifted (brief: every injection must apply)
+            vmArg '-Dmixin.debug.verify=true'
+            vmArg '-Dmixin.debug.countInjections=true'
+        }
+    }
+}
+
+// Fabric API modules the library itself uses. Consumers get these transitively through the POM.
+def fabricModules = [
+        'fabric-api-base',
+        'fabric-command-api-v2',
+        'fabric-lifecycle-events-v1',
+        'fabric-networking-api-v1',
+]
+
+dependencies {
+    minecraft "com.mojang:minecraft:${project.minecraft_version}"
+    implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+
+    fabricModules.each {
+        implementation fabricApi.module(it, project.fabric_api_version)
+    }
+    // full Fabric API only for the dev/test runtime (matches what players install)
+    runtimeOnly "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+}
+
+afterEvaluate {
+    dependencies {
+        // GameTest APIs + FakePlayer (player-evacuation test); test source set only
+        ['fabric-events-interaction-v0', 'fabric-gametest-api-v1', 'fabric-client-gametest-api-v1'].each {
+            gametestImplementation fabricApi.module(it, project.fabric_api_version)
+        }
+    }
+}
+
+fabricApi {
+    configureTests {
+        createSourceSet = true
+        modId = "${project.mod_id}-test"
+        enableGameTests = true
+        enableClientGameTests = true
+        eula = true
+    }
+}
+
+processResources {
+    def props = [
+            mod_id         : project.mod_id,
+            mod_name       : project.mod_name,
+            mod_description: project.mod_description,
+            mod_license    : project.mod_license,
+            mod_version    : project.version,
+            minecraft      : project.minecraft_version,
+            loader         : project.loader_version,
+    ]
+    inputs.properties(props)
+    filteringCharset 'UTF-8'
+    filesMatching('fabric.mod.json') {
+        expand props
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    it.options.encoding = 'UTF-8'
+    it.options.release = 25
+}
+
+java {
+    toolchain.languageVersion = JavaLanguageVersion.of(25)
+    withSourcesJar()
+}
+
+jar {
+    from('LICENSE') {
+        rename { "${it}_${project.mod_id}" }
+    }
+    manifest {
+        attributes(
+                'Specification-Title': project.mod_id,
+                'Specification-Vendor': 'Team Galacticraft',
+                'Specification-Version': project.version,
+                'Implementation-Title': project.archives_base_name,
+                'Implementation-Version': project.version,
+                'Implementation-Vendor': 'Team Galacticraft',
+                'Maven-Artifact': "${project.group}:${project.archives_base_name}:${project.version}",
+        )
+    }
+}
+
+publishing {
+    publications {
+        create('mavenJava', MavenPublication) {
+            artifactId = project.archives_base_name
+            from components.java
+
+            pom {
+                name = project.mod_name
+                description = project.mod_description
+                inceptionYear = '2021'
+                organization {
+                    name = 'Team Galacticraft'
+                    url = 'https://github.com/TeamGalacticraft'
+                }
+                scm {
+                    url = 'https://github.com/Zburgers/DynamicDimensions'
+                }
+                licenses {
+                    license {
+                        name = project.mod_license
+                        url = 'https://github.com/TeamGalacticraft/DynamicDimensions/blob/main/LICENSE'
+                    }
+                }
+            }
+        }
+    }
+}
