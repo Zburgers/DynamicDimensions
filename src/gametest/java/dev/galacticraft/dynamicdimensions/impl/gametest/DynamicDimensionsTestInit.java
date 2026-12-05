@@ -22,8 +22,10 @@
 package dev.galacticraft.dynamicdimensions.impl.gametest;
 
 import dev.galacticraft.dynamicdimensions.api.event.DimensionAddedCallback;
+import dev.galacticraft.dynamicdimensions.api.event.DimensionRemovedCallback;
 import dev.galacticraft.dynamicdimensions.impl.Constants;
 import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import org.jetbrains.annotations.ApiStatus;
 
 /**
@@ -42,5 +44,7 @@ public final class DynamicDimensionsTestInit implements ModInitializer {
         });
         // Listeners may create and delete dimensions (re-entrant use of the registry).
         DimensionAddedCallback.register(TestHooks::onDimensionAdded);
+        DimensionRemovedCallback.register(TestHooks::onDimensionRemoved);
+        ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> TestHooks.onJoin(server));
     }
 }

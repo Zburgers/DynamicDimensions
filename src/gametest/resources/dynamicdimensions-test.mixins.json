@@ -4,7 +4,10 @@
   "package": "dev.galacticraft.dynamicdimensions.impl.gametest.mixin",
   "compatibilityLevel": "JAVA_25",
   "mixins": [
-    "PrepareSpawnTaskTestMixin"
+    "ChunkMapTestMixin",
+    "PrepareSpawnTaskTestMixin",
+    "RegionFileStorageTestMixin",
+    "ServerConfigurationPacketListenerTestMixin"
   ],
   "injectors": {
     "defaultRequire": 1

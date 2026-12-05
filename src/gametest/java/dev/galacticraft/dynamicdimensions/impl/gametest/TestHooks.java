@@ -37,6 +37,8 @@ import org.jetbrains.annotations.ApiStatus;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 
 /**
@@ -58,6 +60,24 @@ public final class TestHooks {
 
     /** Run (once) on the server thread when the next joining player's {@code PrepareSpawnTask} has chosen a spawn level. */
     public static volatile @Nullable Consumer<MinecraftServer> onSpawnChosen;
+    /**
+     * Run (once) on the server thread when the next joining player finishes the configuration phase, right before
+     * {@code PrepareSpawnTask.spawnPlayer} (after the spawn search completed).
+     */
+    public static volatile @Nullable Runnable beforeSpawnPlayer;
+    /** Run (once) by a {@code ServerPlayConnectionEvents.JOIN} listener when the next player joins. */
+    public static volatile @Nullable Consumer<MinecraftServer> onJoin;
+
+    /** Fault injection (test mixins): region file writes of these dimensions fail. */
+    public static final Set<ResourceKey<Level>> failingWrites = ConcurrentHashMap.newKeySet();
+    /** Fault injection (test mixins): closing the region files of these dimensions fails after the real close. */
+    public static final Set<ResourceKey<Level>> failingCloses = ConcurrentHashMap.newKeySet();
+    /** Fault injection (test mixins): the chunk systems of these dimensions always report pending work. */
+    public static final Set<ResourceKey<Level>> stuckChunkSystems = ConcurrentHashMap.newKeySet();
+
+    /** Run (once) by a {@code DimensionRemovedCallback} when the dimension with this id is removed. */
+    public static volatile @Nullable Identifier onRemovedTarget;
+    public static volatile @Nullable Consumer<ServerLevel> onRemoved;
 
     private TestHooks() {}
 
@@ -77,6 +97,23 @@ public final class TestHooks {
 
     public static @Nullable ServerLevel create(MinecraftServer server, Identifier id) {
         return DynamicDimensionRegistry.from(server).createDynamicDimension(id, flatGenerator(server), DynamicDimensionsCommands.copyOverworldType(server.registryAccess()));
+    }
+
+    static void onJoin(MinecraftServer server) {
+        Consumer<MinecraftServer> hook = onJoin;
+        if (hook != null) {
+            onJoin = null;
+            hook.accept(server);
+        }
+    }
+
+    static void onDimensionRemoved(ResourceKey<Level> key, ServerLevel level) {
+        Consumer<ServerLevel> hook = onRemoved;
+        if (hook != null && key.identifier().equals(onRemovedTarget)) {
+            onRemoved = null;
+            onRemovedTarget = null;
+            hook.accept(level);
+        }
     }
 
     static void onDimensionAdded(ResourceKey<Level> key, ServerLevel level) {
