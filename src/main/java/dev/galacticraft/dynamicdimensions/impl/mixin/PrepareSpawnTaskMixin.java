@@ -22,6 +22,7 @@
 package dev.galacticraft.dynamicdimensions.impl.mixin;
 
 import dev.galacticraft.dynamicdimensions.impl.Constants;
+import net.minecraft.core.BlockPos;
 import net.minecraft.network.Connection;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.PlayerSpawnFinder;
@@ -29,6 +30,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.CommonListenerCookie;
 import net.minecraft.server.network.config.PrepareSpawnTask;
+import net.minecraft.util.Util;
 import net.minecraft.world.level.storage.LevelData;
 import net.minecraft.world.phys.Vec2;
 import org.spongepowered.asm.mixin.Final;
@@ -40,15 +42,22 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
+import java.util.concurrent.TimeUnit;
+
 /**
  * A joining player's spawn level is chosen when {@code PrepareSpawnTask} starts, during the configuration phase, and
  * used up to a client round trip later. If that level is a dynamic dimension removed in the meantime, vanilla would load
  * chunks in, and finally block the server thread waiting for entities of, a closed level. Choose a new spawn instead:
- * the world spawn, found the way vanilla finds the spawn of a new player (the coordinates saved in the removed level
- * mean nothing in another level).
+ * the world spawn, found the way vanilla finds the spawn of a new player. Coordinates saved for the removed level mean
+ * nothing in another level, so the search starts at the world spawn position only if the world spawn is in the level
+ * the player now spawns in, and at {@code (0, sea level, 0)} otherwise.
  */
 @Mixin(PrepareSpawnTask.class)
 public abstract class PrepareSpawnTaskMixin {
+    /** Upper bound on finishing a spawn search that was restarted after the configuration phase (see below). */
+    @Unique
+    private static final long RESTARTED_SPAWN_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(10);
+
     @Shadow
     @Final
     private MinecraftServer server;
@@ -73,8 +82,11 @@ public abstract class PrepareSpawnTaskMixin {
         LevelData.RespawnData respawnData = this.server.getWorldData().overworldData().getRespawnData();
         ServerLevel respawnLevel = this.server.getLevel(respawnData.dimension());
         ServerLevel spawnLevel = respawnLevel != null ? respawnLevel : this.server.overworld();
+        BlockPos suggestion = spawnLevel.dimension().equals(respawnData.dimension())
+                ? respawnData.pos()
+                : new BlockPos(0, spawnLevel.getSeaLevel(), 0);
         PrepareSpawnTask self = (PrepareSpawnTask) (Object) this;
-        self.state = self.new Preparing(spawnLevel, PlayerSpawnFinder.findSpawn(spawnLevel, respawnData.pos()), new Vec2(respawnData.yaw(), respawnData.pitch()));
+        self.state = self.new Preparing(spawnLevel, PlayerSpawnFinder.findSpawn(spawnLevel, suggestion), new Vec2(respawnData.yaw(), respawnData.pitch()));
     }
 
     @Inject(method = "tick", at = @At("HEAD"))
@@ -89,13 +101,22 @@ public abstract class PrepareSpawnTaskMixin {
 
     /**
      * The task has already completed when the player is spawned, so a restarted spawn selection is finished here,
-     * driving chunk loading the same way vanilla's {@code waitForEntities} does.
+     * driving chunk loading the same way vanilla's {@code waitForEntities} does, for at most
+     * {@link #RESTARTED_SPAWN_TIMEOUT_NANOS}. If the search does not finish in time the player is disconnected
+     * (vanilla's {@code handleConfigurationFinished} turns the exception into a disconnect) rather than stalling the
+     * server.
      */
     @Inject(method = "spawnPlayer", at = @At("HEAD"))
     private void restartOnSpawn(Connection connection, CommonListenerCookie cookie, CallbackInfoReturnable<ServerPlayer> cir) {
         this.dynamicdimensions$restartIfSpawnLevelRemoved();
         if (!(((PrepareSpawnTask) (Object) this).state instanceof PrepareSpawnTask.Ready)) {
-            this.server.managedBlock(this::tick);
+            long deadline = Util.getNanos() + RESTARTED_SPAWN_TIMEOUT_NANOS;
+            this.server.managedBlock(() -> this.tick() || Util.getNanos() >= deadline);
+            if (!(((PrepareSpawnTask) (Object) this).state instanceof PrepareSpawnTask.Ready)) {
+                this.close();
+                throw new IllegalStateException("Dynamic Dimensions: no spawn position was found within "
+                        + TimeUnit.NANOSECONDS.toSeconds(RESTARTED_SPAWN_TIMEOUT_NANOS) + " s after the spawn level of a joining player was removed");
+            }
         }
     }
 }
