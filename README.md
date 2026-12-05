@@ -12,38 +12,14 @@ repositories {
 }
 ```
 
-Then add the appropriate dependency:
-### Fabric
+Then add the dependency. This branch (`fabric-26.2`) targets **Minecraft 26.2, Fabric only**; it is built with
+non-remapping Loom (Mojang names), so use `implementation`, not `modImplementation`:
 ```groovy
 dependencies {
-    modImplementation("dev.galacticraft.dynamicdimensions-fabric:$dyndims")
+    implementation("dev.galacticraft:dynamicdimensions-fabric:0.10.0+26.2")
 }
 ```
-
-### NeoForge
-```groovy
-dependencies {
-    implementation("dev.galacticraft.dynamicdimensions-neoforge:$dyndims")
-}
-```
-
-### Multiplatform
-```groovy
-// Common
-dependencies {
-    compileOnly("dev.galacticraft.dynamicdimensions-common:$dyndims")
-}
-
-// Fabric
-dependencies {
-    modRuntimeOnly("dev.galacticraft.dynamicdimensions-fabric:$dyndims")
-}
-
-// NeoForge
-dependencies {
-    runtimeOnly("dev.galacticraft.dynamicdimensions-neoforge:$dyndims")
-}
-```
+See [`docs/PORT-26.2.md`](docs/PORT-26.2.md) for what changed from 1.21.1 (notably `ResourceLocation` -> `Identifier`).
 
 ## Using the API
 All APIs dealing with the addition and removal of dynamic dimensions go through the
@@ -56,7 +32,16 @@ To obtain an instance, simply call
 Note that this library does *not* keep track of what dynamic dimensions have been created when the server restarts.
 You will need to track this yourself and then
 [load the dimension](#loading-a-dimension-reads-or-creates-new-level-data)
-again.
+again, typically from a `DynamicDimensionLoadCallback`, which runs while the server starts (after the vanilla levels
+are loaded, before players join):
+
+```java
+DynamicDimensionLoadCallback.register((server, loader) -> {
+    for (MyDimension dim : MyMod.savedDimensions(server)) {
+        loader.loadDynamicDimension(dim.id(), dim.createGenerator(server), dim.createType());
+    }
+});
+```
 
 ### Creating a *new* dimension (overwrites level data)
 Call 
@@ -70,7 +55,7 @@ DimensionType type;
 // ... initialize chunk generator and dimension type ...
 
 DynamicDimensionRegistry registry = DynamicDimensionRegistry.from(server);
-ServerLevel level = registry.createDynamicDimension(ResourceLocation.fromNamespaceAndPath("mymod", "dynamic"), generator, type);
+ServerLevel level = registry.createDynamicDimension(Identifier.fromNamespaceAndPath("mymod", "dynamic"), generator, type);
 
 if (level == null) {
     // failed to create level
@@ -99,7 +84,7 @@ DimensionType type;
 // ... initialize chunk generator and dimension type ...
 
 DynamicDimensionRegistry registry = DynamicDimensionRegistry.from(server);
-ServerLevel level = registry.loadDynamicDimension(ResourceLocation.fromNamespaceAndPath("mymod", "dynamic"), generator, type);
+ServerLevel level = registry.loadDynamicDimension(Identifier.fromNamespaceAndPath("mymod", "dynamic"), generator, type);
 
 if (level == null) {
     // failed to create level
@@ -119,7 +104,7 @@ Call
 with the ID of your dimension and (optionally) a callback to move connected players off-world.
 ```java
 DynamicDimensionRegistry registry = DynamicDimensionRegistry.from(server);
-registry.unloadDynamicDimension(ResourceLocation.fromNamespaceAndPath("mymod", "dynamic"), null);
+registry.unloadDynamicDimension(Identifier.fromNamespaceAndPath("mymod", "dynamic"), null);
 ```
 The dimension will be saved to disk before being unloaded. You can use
 `loadDynamicDimension`
@@ -135,7 +120,7 @@ Call
 with the ID of your dimension and (optionally) a callback to move connected players off-world.
 ```java
 DynamicDimensionRegistry registry = DynamicDimensionRegistry.from(server);
-registry.deleteDynamicDimension(ResourceLocation.fromNamespaceAndPath("mymod", "dynamic"), null);
+registry.deleteDynamicDimension(Identifier.fromNamespaceAndPath("mymod", "dynamic"), null);
 ```
 The dimension will be unloaded, then all the dimension files will be deleted.
 
