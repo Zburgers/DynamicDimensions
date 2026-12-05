@@ -8,5 +8,6 @@
   "command.dynamicdimensions.unload.success": "Unloaded dimension %s",
   "command.dynamicdimensions.remove.queued": "Dimension %s will be removed at the start of the next tick",
   "command.dynamicdimensions.delete.removed": "Dimension %s was removed.",
-  "dynamicdimensions.dimension_disconnect": "The dimension you were in was deleted."
+  "dynamicdimensions.dimension_disconnect": "The dimension you were in was deleted.",
+  "dynamicdimensions.disconnect.apply_timeout": "Disconnected: the game could not apply a dimension change from the server within %s seconds. Rejoin to continue."
 }

@@ -35,6 +35,7 @@ import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.dimension.DimensionType;
 import org.jetbrains.annotations.ApiStatus;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Called when dynamic dimensions should be loaded from the server.
@@ -60,9 +61,11 @@ public interface DynamicDimensionLoadCallback {
          * @param id the id of the dimension. Must be free in the level stem, dimension type, and level registries.
          * @param chunkGenerator the chunk generator to generate the dimension with
          * @param type the dimension type
-         * @return the newly loaded level
+         * @return the newly loaded level, or {@code null} if the dimension was rejected (for example because the id is
+         * already in use) or failed to load; the reason is logged, the dimension's data is kept, and other dimensions
+         * can still be loaded
          */
-        @NotNull ServerLevel loadDynamicDimension(@NotNull Identifier id, @NotNull ChunkGenerator chunkGenerator, @NotNull DimensionType type);
+        @Nullable ServerLevel loadDynamicDimension(@NotNull Identifier id, @NotNull ChunkGenerator chunkGenerator, @NotNull DimensionType type);
 
         /**
          * Creates/loads a new dynamic dimension and applies the given properties before level construction,
@@ -72,23 +75,27 @@ public interface DynamicDimensionLoadCallback {
          * @param type the dimension type
          * @param properties the dimension properties to apply
          * @param server the current minecraft server
-         * @return the newly loaded level
+         * @return the newly loaded level, or {@code null} if the dimension was rejected or failed to load (see
+         * {@link #loadDynamicDimension(Identifier, ChunkGenerator, DimensionType)})
          */
-        default @NotNull ServerLevel loadDynamicDimension(@NotNull Identifier id, @NotNull ChunkGenerator chunkGenerator, @NotNull DimensionType type, @NotNull DynamicDimensionProperties properties, @NotNull MinecraftServer server) {
+        default @Nullable ServerLevel loadDynamicDimension(@NotNull Identifier id, @NotNull ChunkGenerator chunkGenerator, @NotNull DimensionType type, @NotNull DynamicDimensionProperties properties, @NotNull MinecraftServer server) {
             DynamicDimensionRegistry registry = DynamicDimensionRegistry.from(server);
             ResourceKey<Level> key = ResourceKey.create(Registries.DIMENSION, id);
             DynamicDimensionProperties previous = registry.getDimensionProperties(key);
             registry.setDimensionProperties(key, properties);
+            ServerLevel level = null;
             try {
-                return this.loadDynamicDimension(id, chunkGenerator, type);
-            } catch (RuntimeException | Error e) {
-                // a rejected id must not lose the properties that already belonged to it
-                if (previous != null) {
-                    registry.setDimensionProperties(key, previous);
-                } else {
-                    registry.clearDimensionProperties(key);
+                level = this.loadDynamicDimension(id, chunkGenerator, type);
+                return level;
+            } finally {
+                if (level == null) {
+                    // a rejected id must not lose the properties that already belonged to it
+                    if (previous != null) {
+                        registry.setDimensionProperties(key, previous);
+                    } else {
+                        registry.clearDimensionProperties(key);
+                    }
                 }
-                throw e;
             }
         }
     }

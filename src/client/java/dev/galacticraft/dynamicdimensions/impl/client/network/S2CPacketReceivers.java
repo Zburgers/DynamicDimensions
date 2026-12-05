@@ -30,6 +30,7 @@ import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.Registries;
+import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.level.dimension.DimensionType;
 import org.jetbrains.annotations.ApiStatus;
@@ -43,10 +44,13 @@ import java.util.concurrent.TimeoutException;
 @ApiStatus.Internal
 public final class S2CPacketReceivers {
     /**
-     * How long the network thread waits for the client thread to apply a registry change. On timeout the change is
-     * applied by the play-phase handler instead (ordered with vanilla packets, but after later packets were decoded).
+     * How long the network thread waits for the client thread to apply a registry change before disconnecting
+     * (milliseconds; the system property exists for tests). Later packets may reference the change by raw id, so the
+     * client must not decode them first.
      */
-    private static final long APPLY_TIMEOUT_SECONDS = 5;
+    private static final String APPLY_TIMEOUT_PROPERTY = "dynamicdimensions.clientApplyTimeoutMillis";
+    private static final long DEFAULT_APPLY_TIMEOUT_MILLIS = 15_000;
+    public static final String APPLY_TIMEOUT_MESSAGE = "dynamicdimensions.disconnect.apply_timeout";
 
     private S2CPacketReceivers() {}
 
@@ -77,7 +81,9 @@ public final class S2CPacketReceivers {
 
     /**
      * Network thread, right after the payload was decoded and before the next packet is: apply the registry change on
-     * the client thread and wait for it, so packets after this one decode raw ids against the updated registry.
+     * the client thread and wait for it, so packets after this one decode raw ids against the updated registry. If the
+     * client thread does not apply it in time, the connection is closed with a message saying so (decoding further
+     * packets could misread raw ids).
      */
     private static void applyWhileDecoding(@NotNull S2CPackets.DimensionPayload payload) {
         Minecraft client = Minecraft.getInstance();
@@ -92,12 +98,20 @@ public final class S2CPacketReceivers {
         CompletableFuture<Void> applied = client.submit(() -> {
             payload.applyOnce(registry);
         });
+        long timeoutMillis = Long.getLong(APPLY_TIMEOUT_PROPERTY, DEFAULT_APPLY_TIMEOUT_MILLIS);
         try {
-            applied.get(APPLY_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            applied.get(timeoutMillis, TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
-            Constants.LOGGER.warn("Client thread did not apply {} within {} s; it will be applied when the payload is handled", payload.type().id(), APPLY_TIMEOUT_SECONDS);
+            applied.cancel(false);
+            Constants.LOGGER.error("The client thread did not apply {} within {} ms; disconnecting", payload.type().id(), timeoutMillis);
+            ClientPacketListener listener = client.getConnection();
+            if (listener != null) {
+                listener.getConnection().disconnect(Component.translatable(APPLY_TIMEOUT_MESSAGE, timeoutMillis / 1000.0));
+            }
+            throw new DecoderException("Dynamic Dimensions: the client did not apply a dimension change within " + timeoutMillis + " ms");
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            throw new DecoderException("Interrupted while applying " + payload.type().id(), e);
         } catch (ExecutionException e) {
             throw new DecoderException("Failed to apply " + payload.type().id(), e.getCause());
         }

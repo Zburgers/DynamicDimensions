@@ -52,9 +52,13 @@ import java.util.function.Function;
  * ahead of the client thread that handles them. A payload that changes the dimension type registry therefore has to
  * be applied when it is <em>decoded</em>, before the next packet in the stream is decoded: the client installs a
  * {@link #decodeHook} that applies the change (on the client thread, while the network thread waits) as soon as the
- * payload has been read. The play-phase handler then only updates the level list (and applies the change itself if
- * the hook did not, see {@link DimensionPayload#applyOnce}). On the server, a removal waits until queued packets have
- * been encoded before the registry entry is removed (see {@code DynamicDimensionRegistryImpl}).
+ * payload has been read; a client that cannot apply it in time disconnects rather than decode later packets against
+ * a stale registry. The play-phase handler then only updates the level list (and applies the change itself if the
+ * hook did not, see {@link DimensionPayload#applyOnce}).
+ *
+ * <p>The registry only ever grows (or has an entry's value replaced) while players are connected: the dimension type
+ * of a removed dimension is retired, not unregistered (see {@code DynamicDimensionRegistryImpl#retireType}), so raw
+ * ids that are already in flight, including those in tag update packets, never change meaning.</p>
  */
 @ApiStatus.Internal
 public final class S2CPackets {
@@ -109,7 +113,8 @@ public final class S2CPackets {
     }
 
     /**
-     * Tells the client to register a new dimension type (with the same id as the level) and level key.
+     * Tells the client to register a new dimension type (with the same id as the level), or to rebind a retired one
+     * with that id, and to add the level key.
      * The type is encoded with {@link DimensionType#NETWORK_CODEC} and registry-aware ops, exactly as vanilla syncs
      * the dimension type registry during configuration.
      */
@@ -148,7 +153,8 @@ public final class S2CPackets {
     }
 
     /**
-     * Tells the client to forget a dynamic dimension (level key and dimension type).
+     * Tells the client to forget a dynamic dimension's level key. Its dimension type stays registered (retired) on both
+     * sides, so raw ids do not shift.
      */
     public static final class RemoveDimension extends DimensionPayload {
         public static final Type<RemoveDimension> TYPE = new Type<>(Constants.REMOVE_DIMENSION_PACKET);
@@ -168,7 +174,7 @@ public final class S2CPackets {
 
         @Override
         protected void applyTo(@NotNull Registry<DimensionType> registry) {
-            DimensionTypeMirror.applyRemove(registry, this.id);
+            // the dimension type is retired, not removed
         }
 
         @Override
@@ -222,10 +228,15 @@ public final class S2CPackets {
         PayloadTypeRegistry.clientboundPlay().register(SyncDimensions.TYPE, SyncDimensions.CODEC);
     }
 
-    public static void sendCreateDimension(@NotNull ServerPlayer player, @NotNull Identifier id, @NotNull DimensionType type) {
+    /**
+     * @return whether the payload was sent (the client has the mod)
+     */
+    public static boolean sendCreateDimension(@NotNull ServerPlayer player, @NotNull Identifier id, @NotNull DimensionType type) {
         if (ServerPlayNetworking.canSend(player, CreateDimension.TYPE)) {
             ServerPlayNetworking.send(player, new CreateDimension(id, type));
+            return true;
         }
+        return false;
     }
 
     public static void sendRemoveDimension(@NotNull ServerPlayer player, @NotNull Identifier id) {

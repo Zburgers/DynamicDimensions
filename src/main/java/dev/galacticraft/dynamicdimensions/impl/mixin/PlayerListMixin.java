@@ -69,4 +69,13 @@ public abstract class PlayerListMixin {
     private void syncDynamicDimensions(Connection connection, ServerPlayer player, CommonListenerCookie cookie, CallbackInfo ci) {
         ((DynamicDimensionRegistryImpl) DynamicDimensionRegistry.from(this.server)).syncJoiningPlayer(player);
     }
+
+    /**
+     * Fabric's {@code JOIN} event runs between the sync above and the player's insertion into the player list; until
+     * here the registry sends dimension changes to the joining player separately.
+     */
+    @Inject(method = "placeNewPlayer", at = @At("RETURN"))
+    private void endJoinWindow(Connection connection, ServerPlayer player, CommonListenerCookie cookie, CallbackInfo ci) {
+        ((DynamicDimensionRegistryImpl) DynamicDimensionRegistry.from(this.server)).onPlayerPlaced(player);
+    }
 }

@@ -33,19 +33,18 @@ import dev.galacticraft.dynamicdimensions.impl.network.DimensionTypeMirror;
 import dev.galacticraft.dynamicdimensions.impl.network.S2CPackets;
 import dev.galacticraft.dynamicdimensions.impl.registry.RegistryUtil;
 import dev.galacticraft.dynamicdimensions.impl.storage.DimensionStorage;
-import io.netty.channel.Channel;
-import io.netty.channel.EventLoop;
+import dev.galacticraft.dynamicdimensions.impl.storage.StorageFailures;
 import net.minecraft.core.Holder;
 import net.minecraft.core.Registry;
 import net.minecraft.core.registries.Registries;
-import net.minecraft.network.Connection;
+import net.minecraft.nbt.NbtOps;
 import net.minecraft.resources.Identifier;
+import net.minecraft.resources.RegistryOps;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
-import net.minecraft.server.network.ServerConnectionListener;
 import net.minecraft.util.Util;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.TicketStorage;
@@ -63,6 +62,8 @@ import org.jetbrains.annotations.Nullable;
 import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -89,11 +90,6 @@ public class DynamicDimensionRegistryImpl implements DynamicDimensionRegistry {
      */
     static final long MAX_FLUSH_NANOS = TimeUnit.SECONDS.toNanos(10);
     private static final long FLUSH_SLICE_NANOS = TimeUnit.MILLISECONDS.toNanos(1);
-    /**
-     * Upper bound on waiting for every connection's event loop to encode the packets queued before a registry entry
-     * is removed (see {@link #networkBarrier()}).
-     */
-    private static final long NETWORK_BARRIER_NANOS = TimeUnit.SECONDS.toNanos(2);
 
     /**
      * Dynamic dimensions currently loaded on this server. Not persisted: in 26.2 the world-gen settings written to disk
@@ -112,6 +108,17 @@ public class DynamicDimensionRegistryImpl implements DynamicDimensionRegistry {
     private final @NotNull Set<ResourceKey<Level>> quarantined = new LinkedHashSet<>();
     /** Dimension type ids registered by this library (synced to joining players with their full definition). */
     private final @NotNull Set<Identifier> ownedTypes = new LinkedHashSet<>();
+    /**
+     * Owned dimension types whose dimension was removed. They stay registered until the server stops, so the raw ids of
+     * the dimension types after them never shift while clients are connected (see {@link #retireType}); a new dimension
+     * with the same id takes the entry over.
+     */
+    private final @NotNull Set<Identifier> retiredTypes = new LinkedHashSet<>();
+    /**
+     * Players between the join sync and their insertion into the player list (Fabric's {@code JOIN} event runs in
+     * between): they already received the server's dimension types and must receive later changes too.
+     */
+    private final @NotNull Set<ServerPlayer> joining = Collections.newSetFromMap(new IdentityHashMap<>());
     private final @NotNull ArrayDeque<PendingOp> pendingOps = new ArrayDeque<>();
     private boolean tickingLevels = false;
     private int opDepth = 0;
@@ -127,7 +134,10 @@ public class DynamicDimensionRegistryImpl implements DynamicDimensionRegistry {
 
     private sealed interface PendingOp permits AddLevel, RemoveLevel {}
 
-    private record AddLevel(@NotNull ServerLevel level) implements PendingOp {}
+    /**
+     * @param notified players that received the create payload when the dimension type was registered
+     */
+    private record AddLevel(@NotNull ServerLevel level, @NotNull Set<ServerPlayer> notified) implements PendingOp {}
 
     private record RemoveLevel(@NotNull ResourceKey<Level> key, @NotNull PlayerRemover remover, boolean removeFiles) implements PendingOp {}
 
@@ -193,7 +203,31 @@ public class DynamicDimensionRegistryImpl implements DynamicDimensionRegistry {
             DimensionType type = this.dimTypes.getValue(id);
             if (type != null) types.put(id, type);
         }
-        S2CPackets.sendSyncDimensions(player, order, types);
+        if (S2CPackets.sendSyncDimensions(player, order, types)) {
+            this.joining.add(player);
+        }
+    }
+
+    /** {@code placeNewPlayer} RETURN: the player is in the player list now (or failed to join). */
+    public void onPlayerPlaced(@NotNull ServerPlayer player) {
+        this.joining.remove(player);
+    }
+
+    /**
+     * @return every player that has received the dimension type registry: the player list plus players that are being
+     * placed (see {@link #joining})
+     */
+    private @NotNull List<ServerPlayer> syncedPlayers() {
+        this.joining.removeIf(ServerPlayer::hasDisconnected);
+        Set<ServerPlayer> players = Collections.newSetFromMap(new IdentityHashMap<>());
+        List<ServerPlayer> result = new ArrayList<>();
+        for (ServerPlayer player : this.server.getPlayerList().getPlayers()) {
+            if (players.add(player)) result.add(player);
+        }
+        for (ServerPlayer player : this.joining) {
+            if (players.add(player)) result.add(player);
+        }
+        return result;
     }
 
     // ---------------------------------------------------------------- API
@@ -224,6 +258,7 @@ public class DynamicDimensionRegistryImpl implements DynamicDimensionRegistry {
 
     @Override
     public void setDimensionProperties(@NotNull ResourceKey<Level> key, @NotNull DynamicDimensionProperties properties) {
+        this.requireServerThread("setDimensionProperties");
         this.dimensionProperties.put(key, properties);
     }
 
@@ -234,6 +269,7 @@ public class DynamicDimensionRegistryImpl implements DynamicDimensionRegistry {
 
     @Override
     public void clearDimensionProperties(@NotNull ResourceKey<Level> key) {
+        this.requireServerThread("clearDimensionProperties");
         this.dimensionProperties.remove(key);
     }
 
@@ -245,7 +281,7 @@ public class DynamicDimensionRegistryImpl implements DynamicDimensionRegistry {
     @Override
     public boolean anyDimensionExists(@NotNull Identifier id) {
         return this.server.levelKeys().contains(ResourceKey.create(Registries.DIMENSION, id))
-                || this.dimTypes.containsKey(id)
+                || (this.dimTypes.containsKey(id) && !this.retiredTypes.contains(id))
                 || this.stems.containsKey(id);
     }
 
@@ -276,8 +312,9 @@ public class DynamicDimensionRegistryImpl implements DynamicDimensionRegistry {
     }
 
     /**
-     * The loader handed to {@link DynamicDimensionLoadCallback}s at startup: rejections and construction failures
-     * throw instead of returning {@code null}.
+     * The loader handed to {@link DynamicDimensionLoadCallback}s at startup: a rejected dimension, or one that fails to
+     * construct, is logged and skipped (the loader returns {@code null}); its data is kept and the other dimensions
+     * still load.
      */
     public DynamicDimensionLoadCallback.@NotNull DynamicDimensionLoader startupLoader() {
         return new StartupLoader();
@@ -293,6 +330,10 @@ public class DynamicDimensionRegistryImpl implements DynamicDimensionRegistry {
 
     public boolean isRemovalPending(@NotNull ResourceKey<Level> key) {
         return this.pendingRemoval.contains(key);
+    }
+
+    public boolean isTypeRetired(@NotNull Identifier id) {
+        return this.retiredTypes.contains(id);
     }
 
     // ---------------------------------------------------------------- validation
@@ -406,16 +447,25 @@ public class DynamicDimensionRegistryImpl implements DynamicDimensionRegistry {
         boolean typeRegistered = false;
         boolean stemRegistered = false;
         ServerLevel level = null;
+        Set<ServerPlayer> notified = Collections.newSetFromMap(new IdentityHashMap<>());
         try {
-            Holder.Reference<DimensionType> typeHolder = RegistryUtil.registerUnfreeze(this.dimTypes, id, type);
+            Holder.Reference<DimensionType> typeHolder;
+            if (this.retiredTypes.contains(id)) {
+                // take over the retired entry (same raw id); clients rebind it when they receive the create payload
+                DimensionTypeMirror.rebind(this.dimTypes, id, type);
+                this.retiredTypes.remove(id);
+                typeHolder = this.dimTypes.getOrThrow(ResourceKey.create(Registries.DIMENSION_TYPE, id));
+            } else {
+                typeHolder = RegistryUtil.registerUnfreeze(this.dimTypes, id, type);
+                this.ownedTypes.add(id);
+            }
             typeRegistered = true;
-            this.ownedTypes.add(id);
             LevelStem stem = new LevelStem(typeHolder, generator);
             RegistryUtil.registerUnfreeze(this.stems, id, stem);
             stemRegistered = true;
 
-            for (ServerPlayer player : this.server.getPlayerList().getPlayers()) {
-                S2CPackets.sendCreateDimension(player, id, type);
+            for (ServerPlayer player : this.syncedPlayers()) {
+                if (S2CPackets.sendCreateDimension(player, id, type)) notified.add(player);
             }
 
             level = this.constructLevel(key, this.server.getWorldData(), stem);
@@ -430,11 +480,11 @@ public class DynamicDimensionRegistryImpl implements DynamicDimensionRegistry {
                 }
             }
             if (stemRegistered) RegistryUtil.unregister(this.stems, id);
-            if (typeRegistered) this.unregisterTypeSynced(id, id);
+            if (typeRegistered) this.retireType(id, id);
             throw t;
         }
 
-        this.submitOp(new AddLevel(level));
+        this.submitOp(new AddLevel(level, notified));
         return level;
     }
 
@@ -511,7 +561,7 @@ public class DynamicDimensionRegistryImpl implements DynamicDimensionRegistry {
         try {
             return switch (op) {
                 case AddLevel add -> {
-                    this.addLevel(add.level());
+                    this.addLevel(add.level(), add.notified());
                     yield true;
                 }
                 case RemoveLevel remove -> this.removeLevel(remove.key(), remove.remover(), remove.removeFiles());
@@ -523,33 +573,40 @@ public class DynamicDimensionRegistryImpl implements DynamicDimensionRegistry {
         }
     }
 
-    private void addLevel(@NotNull ServerLevel level) {
+    private void addLevel(@NotNull ServerLevel level, @NotNull Set<ServerPlayer> notified) {
         ResourceKey<Level> key = level.dimension();
         this.pendingCreation.remove(key);
         this.levels().put(key, level);
         this.dynamicDimensions.add(key);
         // Players who joined after the create payload was sent got the dimension type through the join sync, but their
         // login packet listed the server's levels before this one was added. The payload is idempotent on the client.
-        for (ServerPlayer player : this.server.getPlayerList().getPlayers()) {
-            S2CPackets.sendCreateDimension(player, key.identifier(), level.dimensionType());
+        for (ServerPlayer player : this.syncedPlayers()) {
+            if (!notified.contains(player)) {
+                S2CPackets.sendCreateDimension(player, key.identifier(), level.dimensionType());
+            }
         }
+        // The level is ticked with the others from the next tick on, as vanilla levels are.
         DimensionAddedCallback.invoke(key, level);
-        level.tick(() -> true);
     }
 
     // ---------------------------------------------------------------- removal
 
     /**
      * Mirrors the per-level part of vanilla {@code MinecraftServer#stopServer}, but every step that can fail aborts the
-     * removal while the level is still intact:
+     * removal while the level is still intact, and nothing is unregistered or deleted unless saving and closing are
+     * known to have succeeded:
      * <ol>
      *     <li>evacuate players (the dimension stays loaded if any player cannot be moved out);</li>
      *     <li>deactivate tickets and flush the chunk system, bounded by {@link #MAX_FLUSH_NANOS} (on timeout the tickets
      *     are reactivated and the dimension stays loaded);</li>
-     *     <li>save (on failure the dimension stays loaded and nothing is deleted);</li>
-     *     <li>fire {@link DimensionRemovedCallback}, drop the level and close it (on failure the dimension is quarantined:
-     *     registry entries and files are kept);</li>
-     *     <li>unregister the level stem and dimension type, tell clients, and delete the files if requested.</li>
+     *     <li>save; on an exception, or a write failure vanilla only logged (see {@link StorageFailures}), the dimension
+     *     stays loaded and nothing is deleted;</li>
+     *     <li>fire {@link DimensionRemovedCallback}, then check again that the level is empty (a callback may have moved
+     *     a player in; anyone found is evacuated with {@link PlayerRemover#DEFAULT}, and if that fails the dimension
+     *     stays loaded);</li>
+     *     <li>drop the level and close it (close saves once more; on an exception or a logged write/close failure the
+     *     dimension is quarantined: registry entries and files are kept);</li>
+     *     <li>unregister the level stem, retire the dimension type, tell clients, and delete the files if requested.</li>
      * </ol>
      *
      * @return {@code true} if the level was removed (and its files deleted, if requested)
@@ -566,11 +623,11 @@ public class DynamicDimensionRegistryImpl implements DynamicDimensionRegistry {
             return false;
         }
 
+        long failureMark = StorageFailures.mark();
         boolean noSave = level.noSave;
         level.noSave = false;
         if (!this.flushChunkSystem(level)) {
-            level.noSave = noSave;
-            activateSavedTickets(level);
+            restore(level, noSave);
             Constants.LOGGER.error("Removal of dynamic dimension {} aborted: the chunk system still had pending work after {} ms; the dimension stays loaded",
                     key.identifier(), TimeUnit.NANOSECONDS.toMillis(MAX_FLUSH_NANOS));
             return false;
@@ -578,33 +635,60 @@ public class DynamicDimensionRegistryImpl implements DynamicDimensionRegistry {
         try {
             level.save(null, true, false);
         } catch (RuntimeException e) {
-            level.noSave = noSave;
-            activateSavedTickets(level);
+            restore(level, noSave);
             Constants.LOGGER.error("Removal of dynamic dimension {} aborted: saving failed; the dimension stays loaded and no files are deleted", key.identifier(), e);
+            return false;
+        }
+        if (this.storageFailedSince(failureMark, key)) {
+            restore(level, noSave);
+            Constants.LOGGER.error("Removal of dynamic dimension {} aborted: writing its data failed (see the errors above); the dimension stays loaded and no files are deleted", key.identifier());
             return false;
         }
 
         DimensionRemovedCallback.invoke(key, level);
 
+        if (!level.players().isEmpty()) {
+            Constants.LOGGER.warn("A removal callback moved players into dynamic dimension {}; moving them out again", key.identifier());
+            if (!this.evacuate(level, PlayerRemover.DEFAULT)) {
+                restore(level, noSave);
+                Constants.LOGGER.error("Removal of dynamic dimension {} aborted: players moved in by a removal callback could not be moved out; the dimension stays loaded", key.identifier());
+                return false;
+            }
+        }
+
         Identifier typeId = level.dimensionTypeRegistration().unwrapKey().map(ResourceKey::identifier).orElse(null);
         this.levels().remove(key);
         this.dynamicDimensions.remove(key);
+        Throwable closeFailure = null;
         try {
             level.close();
         } catch (IOException | RuntimeException e) {
+            closeFailure = e;
+        }
+        if (closeFailure != null || this.storageFailedSince(failureMark, key)) {
             this.quarantined.add(key);
-            Constants.LOGGER.error("Failed to close dynamic dimension {} after saving it. It is quarantined: its registry entries and files are kept and the id cannot be reused until the server restarts.", key.identifier(), e);
+            Constants.LOGGER.error("Failed to save or close dynamic dimension {} while closing it. It is quarantined: its registry entries and files are kept and the id cannot be reused until the server restarts.", key.identifier(), closeFailure);
             return false;
         }
 
         RegistryUtil.unregister(this.stems, key.identifier());
-        this.unregisterTypeSynced(key.identifier(), typeId);
+        this.retireType(key.identifier(), typeId);
 
         if (removeFiles) {
             this.dimensionProperties.remove(key);
             return DimensionStorage.deleteOwnedDirectory(this.storage(), key, this.otherKnownKeys(key));
         }
         return true;
+    }
+
+    /** Undoes the preparation of an aborted removal: the level keeps running as before. */
+    private static void restore(@NotNull ServerLevel level, boolean noSave) {
+        level.noSave = noSave;
+        activateSavedTickets(level);
+    }
+
+    private boolean storageFailedSince(long mark, @NotNull ResourceKey<Level> key) {
+        return StorageFailures.failedSince(mark, key, this.storage().getDimensionPath(key));
     }
 
     /**
@@ -667,51 +751,33 @@ public class DynamicDimensionRegistryImpl implements DynamicDimensionRegistry {
     }
 
     /**
-     * Unregisters a dimension type and tells clients, without shifting the raw ids of packets that are still in flight.
+     * Retires the dimension type of a removed dimension and tells clients the level is gone.
      *
-     * <p>Vanilla encodes dimension type holders by raw id on the connection's event loop, when the packet is written.
-     * Removing an entry from the middle of the registry shifts the raw ids of every later entry, so packets queued
-     * before the removal must be encoded before the registry changes: {@link #networkBarrier()} waits until every
-     * connection's event loop has processed everything queued so far. The removal payload is sent afterwards, so every
-     * packet before it in the stream uses the old ids and every packet after it the new ones; the client applies the
-     * removal while decoding that payload (see {@code S2CPacketReceivers}).</p>
+     * <p>Vanilla encodes dimension type holders by raw id, on the connection's event loop, when a packet is written,
+     * and the client decodes them ahead of the thread that applies registry changes. Unregistering an entry from the
+     * middle of the registry would shift the raw ids of every later entry while packets (including tag updates, whose
+     * raw ids are fixed when the packet is created) are in flight. The type therefore stays registered, with an
+     * unchanged raw id, until the server stops: it no longer counts as an existing dimension
+     * ({@link #anyDimensionExists}), and a new dimension with the same id takes the entry over (see
+     * {@link #createChecked}). Clients keep their copy of the entry as well.</p>
+     *
+     * <p>The retired entry is rebound to a copy of its value, so the caller's {@link DimensionType} instance can be
+     * registered again under another id, as it could before.</p>
      */
-    private void unregisterTypeSynced(@NotNull Identifier levelId, @Nullable Identifier typeId) {
-        this.networkBarrier();
-        if (typeId != null) {
-            RegistryUtil.unregister(this.dimTypes, typeId);
-            this.ownedTypes.remove(typeId);
+    private void retireType(@NotNull Identifier levelId, @Nullable Identifier typeId) {
+        if (typeId != null && this.ownedTypes.contains(typeId)) {
+            this.retiredTypes.add(typeId);
+            DimensionType value = this.dimTypes.getValue(typeId);
+            if (value != null) {
+                RegistryOps<net.minecraft.nbt.Tag> ops = RegistryOps.create(NbtOps.INSTANCE, this.server.registryAccess());
+                DimensionType.DIRECT_CODEC.encodeStart(ops, value)
+                        .flatMap(tag -> DimensionType.DIRECT_CODEC.parse(ops, tag))
+                        .ifSuccess(copy -> DimensionTypeMirror.rebind(this.dimTypes, typeId, copy))
+                        .ifError(error -> Constants.LOGGER.warn("Could not copy retired dimension type {}: {}", typeId, error.message()));
+            }
         }
-        for (ServerPlayer player : this.server.getPlayerList().getPlayers()) {
+        for (ServerPlayer player : this.syncedPlayers()) {
             S2CPackets.sendRemoveDimension(player, levelId);
-        }
-    }
-
-    private void networkBarrier() {
-        ServerConnectionListener listener = this.server.getConnection();
-        if (listener == null) return;
-        List<io.netty.util.concurrent.Future<?>> barriers = new ArrayList<>();
-        List<Connection> connections = listener.getConnections();
-        synchronized (connections) {
-            for (Connection connection : connections) {
-                Channel channel = connection.channel;
-                if (channel == null || !channel.isOpen()) continue;
-                EventLoop loop = channel.eventLoop();
-                if (loop.inEventLoop()) continue;
-                try {
-                    barriers.add(loop.submit(() -> {}));
-                } catch (RuntimeException ignored) {
-                    // event loop shutting down; nothing left to encode
-                }
-            }
-        }
-        long deadline = Util.getNanos() + NETWORK_BARRIER_NANOS;
-        for (io.netty.util.concurrent.Future<?> barrier : barriers) {
-            long remaining = deadline - Util.getNanos();
-            if (remaining <= 0 || !barrier.awaitUninterruptibly(remaining, TimeUnit.NANOSECONDS)) {
-                Constants.LOGGER.warn("Timed out waiting for network threads to flush before removing a dimension type; a slow client may receive stale dimension type ids");
-                return;
-            }
         }
     }
 
@@ -726,31 +792,36 @@ public class DynamicDimensionRegistryImpl implements DynamicDimensionRegistry {
     }
 
     /**
-     * Loader handed to {@link DynamicDimensionLoadCallback}s at startup: the same validation as runtime loads, but a
-     * rejected dimension throws (the loader contract returns a non-null level) before any registry or storage work.
+     * Loader handed to {@link DynamicDimensionLoadCallback}s at startup: the same validation as runtime loads. A
+     * dimension that is rejected (for example an id that collides with another dimension) or fails to construct is
+     * logged and skipped: the loader returns {@code null}, its data is left untouched, and the server keeps starting.
      */
     private final class StartupLoader implements DynamicDimensionLoadCallback.DynamicDimensionLoader {
         @Override
-        public @NotNull ServerLevel loadDynamicDimension(@NotNull Identifier id, @NotNull ChunkGenerator chunkGenerator, @NotNull DimensionType type) {
+        public @Nullable ServerLevel loadDynamicDimension(@NotNull Identifier id, @NotNull ChunkGenerator chunkGenerator, @NotNull DimensionType type) {
             DynamicDimensionRegistryImpl.this.requireServerThread("DynamicDimensionLoader.loadDynamicDimension");
             Constants.LOGGER.debug("Loading dynamic dimension '{}'", id);
             try {
                 return DynamicDimensionRegistryImpl.this.createChecked(id, chunkGenerator, type, false);
             } catch (DimensionRejectedException e) {
-                throw new DimensionRejectedException("Cannot load dynamic dimension '" + id + "': " + e.getMessage());
+                Constants.LOGGER.warn("Not loading dynamic dimension '{}': {}. Its data is kept.", id, e.getMessage());
+                return null;
+            } catch (RuntimeException e) {
+                // construction failed and was rolled back (logged by createChecked)
+                Constants.LOGGER.warn("Not loading dynamic dimension '{}': it failed to construct. Its data is kept.", id);
+                return null;
             }
         }
 
         @Override
-        public @NotNull ServerLevel loadDynamicDimension(@NotNull Identifier id, @NotNull ChunkGenerator chunkGenerator, @NotNull DimensionType type, @NotNull DynamicDimensionProperties properties, @NotNull MinecraftServer server) {
+        public @Nullable ServerLevel loadDynamicDimension(@NotNull Identifier id, @NotNull ChunkGenerator chunkGenerator, @NotNull DimensionType type, @NotNull DynamicDimensionProperties properties, @NotNull MinecraftServer server) {
             DynamicDimensionRegistryImpl.this.requireServerThread("DynamicDimensionLoader.loadDynamicDimension");
             String problem = DynamicDimensionRegistryImpl.this.findCreateProblem(id, type);
             if (problem != null) {
-                throw new DimensionRejectedException("Cannot load dynamic dimension '" + id + "': " + problem);
+                Constants.LOGGER.warn("Not loading dynamic dimension '{}': {}. Its data is kept.", id, problem);
+                return null;
             }
-            ServerLevel level = DynamicDimensionRegistryImpl.this.withProperties(ResourceKey.create(Registries.DIMENSION, id), properties, () -> this.loadDynamicDimension(id, chunkGenerator, type));
-            assert level != null;
-            return level;
+            return DynamicDimensionRegistryImpl.this.withProperties(ResourceKey.create(Registries.DIMENSION, id), properties, () -> this.loadDynamicDimension(id, chunkGenerator, type));
         }
     }
 }
